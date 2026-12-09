@@ -236,7 +236,7 @@ async def _show(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
 @router.callback_query()
 async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: Bot) -> None:
     data, uid = cq.data or "", cq.from_user.id
-    if not guard.is_staff(uid) or guard.channel_id is None:
+    if not guard.is_staff(uid) or not guard.channel_ids:
         await cq.answer("⛔ Not allowed.", show_alert=True)
         return
     if data.startswith(OWNER_PREFIXES) and not guard.is_owner(uid):

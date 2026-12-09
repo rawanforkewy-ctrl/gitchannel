@@ -27,6 +27,7 @@ PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
 CREATE TABLE IF NOT EXISTS meta      (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channels  (chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS admins    (user_id INTEGER PRIMARY KEY, name TEXT, rights TEXT NOT NULL,
                                       restricted INTEGER NOT NULL DEFAULT 0, added_by INTEGER, added_at REAL);
 CREATE TABLE IF NOT EXISTS signatures(signature TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
@@ -68,6 +69,16 @@ class Store:
         self.settings.update(saved)
         self.settings["flags"] = flags
         self.bound_channel: int | None = int(meta["channel_id"]) if "channel_id" in meta else None
+        self.channels: set[int] = {chat_id for (chat_id,) in self._conn.execute("SELECT chat_id FROM channels")}
+        self.channel_registry_initialized = "channel_registry_initialized" in meta
+        if self.channels:
+            self.channel_registry_initialized = True
+        if self.bound_channel is not None:
+            self.channels.add(self.bound_channel)
+            self.channel_registry_initialized = True
+            self._conn.execute("INSERT OR IGNORE INTO channels VALUES (?)", (self.bound_channel,))
+        if self.channel_registry_initialized and "channel_registry_initialized" not in meta:
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('channel_registry_initialized', '1')")
 
         self.admins: dict[int, Admin] = {}
         for uid, name, rights, restricted, added_by, added_at in self._conn.execute("SELECT * FROM admins"):
@@ -84,7 +95,7 @@ class Store:
         self.stats.update(dict(self._conn.execute("SELECT key, value FROM stats")))
 
         # message_id -> (text, media signature) for edit detection; bounded.
-        self.recent_posts: OrderedDict[int, tuple[str, str | None]] = OrderedDict()
+        self.recent_posts: OrderedDict[tuple[int, int], tuple[str, str | None]] = OrderedDict()
 
     # ------------------------------------------------------------ write queue
     async def start(self) -> None:
@@ -139,8 +150,30 @@ class Store:
         return new
 
     def bind_channel(self, chat_id: int) -> None:
-        self.bound_channel = chat_id
-        self._w("INSERT OR REPLACE INTO meta VALUES ('channel_id', ?)", (str(chat_id),))
+        self.add_channel(chat_id)
+        if self.bound_channel is None:
+            self.bound_channel = chat_id
+            self._w("INSERT OR REPLACE INTO meta VALUES ('channel_id', ?)", (str(chat_id),))
+
+    def add_channel(self, chat_id: int) -> bool:
+        added = chat_id not in self.channels
+        self.channels.add(chat_id)
+        if not self.channel_registry_initialized:
+            self.channel_registry_initialized = True
+            self._w("INSERT OR REPLACE INTO meta VALUES ('channel_registry_initialized', '1')")
+        if added:
+            self._w("INSERT OR IGNORE INTO channels VALUES (?)", (chat_id,))
+        return added
+
+    def remove_channel(self, chat_id: int) -> None:
+        self.channels.discard(chat_id)
+        self._w("DELETE FROM channels WHERE chat_id=?", (chat_id,))
+        if self.bound_channel == chat_id:
+            self.bound_channel = min(self.channels) if self.channels else None
+            if self.bound_channel is None:
+                self._w("DELETE FROM meta WHERE key='channel_id'")
+            else:
+                self._w("INSERT OR REPLACE INTO meta VALUES ('channel_id', ?)", (str(self.bound_channel),))
 
     # ----------------------------------------------------------------- admins
     def save_admin(self, a: Admin) -> None:
@@ -223,8 +256,8 @@ class Store:
             self._w(f"DELETE FROM {table} WHERE id <= (SELECT MAX(id) FROM {table}) - ?", (LOG_RETENTION_ROWS,))
 
     # ----------------------------------------------------------- edit cache
-    def remember_post(self, message_id: int, text: str, media: str | None) -> None:
-        self.recent_posts[message_id] = (text, media)
+    def remember_post(self, chat_id: int, message_id: int, text: str, media: str | None) -> None:
+        self.recent_posts[(chat_id, message_id)] = (text, media)
         if len(self.recent_posts) > 20_000:
             self.recent_posts.popitem(last=False)
 

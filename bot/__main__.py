@@ -59,8 +59,8 @@ async def main() -> None:
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS],
                               scope=BotCommandScopeAllPrivateChats())
     maint = asyncio.create_task(_maintenance(guard))
-    log.info("Protecting channel %s | owners %s | %d admins | %d words",
-             guard.channel_id, sorted(cfg.owner_ids), len(store.admins), len(store.words))
+    log.info("Protecting channels %s | owners %s | %d admins | %d words",
+             list(guard.channel_ids), sorted(cfg.owner_ids), len(store.admins), len(store.words))
     try:
         if cfg.use_webhook:
             await _run_webhook(bot, dp, cfg, updates)

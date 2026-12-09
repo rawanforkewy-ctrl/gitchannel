@@ -29,16 +29,25 @@ class Guard:
         self.bot = bot
         self.store = store
         self.cfg = cfg
+        if cfg.channel_id is not None and not store.channel_registry_initialized:
+            store.bind_channel(cfg.channel_id)
         self.rates = d.RateTracker()
-        self._admin_cache: tuple[float, list] = (0.0, [])
-        self._bot_rights: tuple[float, dict] = (0.0, {})
+        self._admin_cache: dict[int, tuple[float, list]] = {}
+        self._bot_rights: dict[int, tuple[float, dict]] = {}
         self._tasks: set[asyncio.Task] = set()
         self._emergency_lock = asyncio.Lock()
 
     # ----------------------------------------------------------------- basics
     @property
     def channel_id(self) -> int | None:
-        return self.cfg.channel_id or self.store.bound_channel
+        return min(self.channel_ids) if self.channel_ids else None
+
+    @property
+    def channel_ids(self) -> tuple[int, ...]:
+        return tuple(sorted(self.store.channels))
+
+    def is_protected_channel(self, chat_id: int) -> bool:
+        return chat_id in self.store.channels
 
     def is_owner(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.cfg.owner_ids
@@ -65,19 +74,19 @@ class Guard:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
     # --------------------------------------------------------------- identity
-    async def _channel_admins(self) -> list:
-        ts, admins = self._admin_cache
+    async def _channel_admins(self, chat_id: int) -> list:
+        ts, admins = self._admin_cache.get(chat_id, (0.0, []))
         if time.monotonic() - ts < 300:
             return admins
         try:
-            admins = await self.bot.get_chat_administrators(self.channel_id)
+            admins = await self.bot.get_chat_administrators(chat_id)
         except TelegramAPIError as e:
             log.debug("get_chat_administrators failed: %s", e)
-        self._admin_cache = (time.monotonic(), admins)
+        self._admin_cache[chat_id] = (time.monotonic(), admins)
         return admins
 
     def invalidate_admin_cache(self) -> None:
-        self._admin_cache = (0.0, [])
+        self._admin_cache.clear()
 
     async def resolve(self, m: Message) -> Actor:
         sig = m.author_signature
@@ -87,7 +96,7 @@ class Guard:
         uid = self.store.signatures.get(key)
         if uid is None:
             # Best effort: match the signature against the live admin list.
-            for member in await self._channel_admins():
+            for member in await self._channel_admins(m.chat.id):
                 u = member.user
                 names = (u.full_name, u.first_name, u.username, getattr(member, "custom_title", None))
                 if any(n and d.normalize(n).strip() == key for n in names):
@@ -104,24 +113,34 @@ class Guard:
         return Actor("admin" if not a.restricted else "restricted_admin", uid, a.name or sig)
 
     # ------------------------------------------------------- telegram rights
-    async def bot_rights(self, force: bool = False) -> dict[str, bool]:
-        ts, rights = self._bot_rights
+    async def bot_rights(self, chat_id: int, force: bool = False) -> dict[str, bool]:
+        ts, rights = self._bot_rights.get(chat_id, (0.0, {}))
         if not force and rights and time.monotonic() - ts < 120:
             return rights
         try:
             me = await self.bot.me()
-            member = await self.bot.get_chat_member(self.channel_id, me.id)
+            member = await self.bot.get_chat_member(chat_id, me.id)
             rights = {r: bool(getattr(member, r, False)) for r in REQUIRED_BOT_RIGHTS}
         except TelegramAPIError as e:
-            log.warning("Could not read the bot's own rights: %s", e)
+            log.warning("Could not read the bot's own rights in %s: %s", chat_id, e)
             rights = dict.fromkeys(REQUIRED_BOT_RIGHTS, False)
-        self._bot_rights = (time.monotonic(), rights)
+        self._bot_rights[chat_id] = (time.monotonic(), rights)
         return rights
 
     async def apply_rights(self, user_id: int, rights: dict) -> tuple[bool, str]:
+        channel_ids = self.channel_ids
+        if not channel_ids:
+            return False, "No protected channels are registered."
+        results = await asyncio.gather(*(self._apply_rights(chat_id, user_id, rights)
+                                         for chat_id in channel_ids))
+        failures = [f"{chat_id}: {message}" for chat_id, (ok, message) in zip(channel_ids, results)
+                    if not ok]
+        return (not failures, "OK" if not failures else " | ".join(failures))
+
+    async def _apply_rights(self, chat_id: int, user_id: int, rights: dict) -> tuple[bool, str]:
         try:
             await self.bot.promote_chat_member(
-                self.channel_id, user_id, is_anonymous=False, **dict(NO_RIGHTS, **rights)
+                chat_id, user_id, is_anonymous=False, **dict(NO_RIGHTS, **rights)
             )
             self.invalidate_admin_cache()
             return True, "OK"
@@ -236,7 +255,7 @@ class Guard:
             action += " + " + "; ".join(notes)
         author = actor.name or ("Owner" if actor.kind == "owner" else "Channel (unsigned)")
         st.log_violation(actor.user_id, author, v.violation, content, action)
-        await self.alert(v.violation, author, actor.user_id, action, content, headline)
+        await self.alert(v.violation, author, actor.user_id, action, content, headline, m.chat.id)
 
     # ------------------------------------------------------------------ alerts
     def _render(self, **fields) -> str:
@@ -248,7 +267,7 @@ class Guard:
             return _format(DEFAULT_ALERT_TEMPLATE, safe)
 
     async def alert(self, violation: str, name: str, user_id: int | None, action: str,
-                    content: str, headline: str | None = None) -> None:
+                    content: str, headline: str | None = None, source_chat_id: int | None = None) -> None:
         body = self._render(
             violation=violation, name=name, username="-", user_id=user_id or "not available",
             link=f"tg://user?id={user_id}" if user_id else "-", time=time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -260,8 +279,8 @@ class Guard:
         s = self.store.settings
         if s["alert_chat_id"]:
             recipients.add(s["alert_chat_id"])
-        elif s["public_alerts"] and self.channel_id:
-            recipients.add(self.channel_id)
+        elif s["public_alerts"] and source_chat_id is not None:
+            recipients.add(source_chat_id)
         await asyncio.gather(*(self._send(r, body) for r in recipients))
 
     async def _send(self, chat_id: int, text: str) -> None:

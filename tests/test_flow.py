@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiogram.types import Message
@@ -10,10 +11,11 @@ from aiogram.types import Message
 from bot.config import Config
 from bot.engine import evaluate
 from bot.guard import Guard
-from bot.handlers.channel import on_edit, on_post
+from bot.handlers.channel import on_edit, on_membership, on_post
 from bot.storage import Admin, Store
 
 CH = -100123
+CH2 = -100456
 OWNER = 1
 
 
@@ -32,8 +34,8 @@ class FakeBot:
         return [c[0] for c in self.calls]
 
 
-def msg(mid=1, text=None, sig=None, **extra):
-    data = {"message_id": mid, "date": int(time.time()), "chat": {"id": CH, "type": "channel", "title": "T"}}
+def msg(mid=1, text=None, sig=None, chat_id=CH, **extra):
+    data = {"message_id": mid, "date": int(time.time()), "chat": {"id": chat_id, "type": "channel", "title": "T"}}
     if text is not None:
         data["text"] = text
     if sig:
@@ -63,6 +65,30 @@ def test_clean_post_untouched(env):
     guard, bot = env
     run(_post(guard, msg(text="مرحبا بالجميع")))
     assert "delete_message" not in bot.names()
+
+
+def test_added_channel_is_protected(env):
+    guard, bot = env
+    update = SimpleNamespace(
+        chat=SimpleNamespace(id=CH2, type="channel", title="Second"),
+        new_chat_member=SimpleNamespace(status="administrator"),
+    )
+    run(on_membership(update, guard, bot))
+
+    run(_post(guard, msg(text="check k.xx", chat_id=CH2)))
+
+    assert CH2 in guard.store.channels
+    assert ("delete_message", (CH2, 1), {}) in bot.calls
+
+
+def test_rights_are_applied_to_every_channel(env):
+    guard, bot = env
+    guard.store.add_channel(CH2)
+
+    ok, _ = run(guard.apply_rights(55, {"can_post_messages": True}))
+
+    assert ok
+    assert {call[1][0] for call in bot.calls if call[0] == "promote_chat_member"} == {CH, CH2}
 
 
 def test_link_deleted_and_owner_alerted(env):
@@ -133,11 +159,13 @@ def test_seed_import(tmp_path):
                        "admins": [{"user_id": 9, "rights": {"can_post_messages": True}, "restricted": True,
                                    "signature": "Zed"}],
                        "words": ["Bomb", "bomb"], "stats": {"deleted": 5}, "channel_id": CH})
+    store.add_channel(CH2)
     store2 = Store(tmp_path / "s.db")
     assert store2.settings["english_mode"] == "delete_all"
     assert store2.settings["flags"]["block_gif"] is False and store2.settings["flags"]["block_links"] is True
     assert store2.admins[9].restricted and store2.signatures["zed"] == 9
     assert store2.words == ["bomb"] and store2.stats["deleted"] == 5 and store2.bound_channel == CH
+    assert store2.channels == {CH, CH2}
 
 
 def test_real_seed_loads(tmp_path):

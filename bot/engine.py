@@ -142,7 +142,7 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
     # channel", so these are tracked per signature (or channel-wide).
     if rates is None:
         return None
-    author = actor.user_id or (m.author_signature and d.normalize(m.author_signature)) or "channel"
+    author = (m.chat.id, actor.user_id or (m.author_signature and d.normalize(m.author_signature)) or "channel")
     if f["anti_duplicate"]:
         sig = media_signature(m) or (hashlib.blake2b(text.strip().encode(), digest_size=12).hexdigest()
                                      if text.strip() else None)
@@ -158,7 +158,7 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
 def evaluate_edit(m: Message, actor: Actor, store: Store) -> Verdict | None:
     f = store.settings["flags"]
     new_media = media_signature(m)
-    old = store.recent_posts.get(m.message_id)
+    old = store.recent_posts.get((m.chat.id, m.message_id))
     if new_media:
         replaced = old is None or old[1] != new_media
         if replaced and f["block_edited_media"]:

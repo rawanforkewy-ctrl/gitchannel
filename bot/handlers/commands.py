@@ -52,8 +52,8 @@ def _rights_text(rights: dict) -> str:
 
 
 async def _need_channel(m: Message, guard: Guard) -> bool:
-    if guard.channel_id is None:
-        await m.answer("No protected channel yet. Set ALLOWED_CHAT_ID, or add me to your channel as admin.")
+    if not guard.channel_ids:
+        await m.answer("No protected channels yet. Add me to a channel as an administrator.")
         return True
     return False
 
@@ -73,10 +73,14 @@ async def _need_staff(m: Message, guard: Guard) -> bool:
 
 
 async def _rights_warning(guard: Guard) -> str:
-    missing = [r for r, ok in (await guard.bot_rights(force=True)).items() if not ok]
-    if not missing:
+    missing_by_channel = []
+    for channel_id in guard.channel_ids:
+        missing = [right for right, ok in (await guard.bot_rights(channel_id, force=True)).items() if not ok]
+        if missing:
+            missing_by_channel.append(f"<code>{channel_id}</code>: {', '.join(missing)}")
+    if not missing_by_channel:
         return ""
-    return ("\n\n⚠️ The bot itself is missing: <code>" + ", ".join(missing) + "</code>. "
+    return ("\n\n⚠️ The bot itself is missing rights:\n" + "\n".join(missing_by_channel) + ". "
             "Give it these rights in Channel → Administrators, or nothing can be enforced on Telegram.")
 
 
@@ -114,11 +118,14 @@ async def logs_cmd(m: Message, guard: Guard) -> None:
 async def check_cmd(m: Message, guard: Guard) -> None:
     if await _need_staff(m, guard):
         return
-    rights = await guard.bot_rights(force=True)
-    lines = [f"{'✅' if ok else '❌'} <code>{r}</code>" for r, ok in rights.items()]
+    channel_lines = []
+    for channel_id in guard.channel_ids:
+        rights = await guard.bot_rights(channel_id, force=True)
+        lines = [f"{'✅' if ok else '❌'} <code>{right}</code>" for right, ok in rights.items()]
+        channel_lines.append(f"<b>Channel <code>{channel_id}</code></b>\n" + "\n".join(lines))
     mode = "webhook" if guard.cfg.use_webhook else "polling"
     await m.answer(
-        f"<b>Bot rights in <code>{guard.channel_id}</code></b>\n" + "\n".join(lines)
+        "\n\n".join(channel_lines)
         + f"\n\nMode: {mode} | admins: {len(guard.store.admins)} | words: {len(guard.store.words)}"
     )
 
