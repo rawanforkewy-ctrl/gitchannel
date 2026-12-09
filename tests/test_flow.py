@@ -106,10 +106,37 @@ def test_hidden_text_link(env):
     assert "delete_message" in bot.names()
 
 
-def test_owner_signature_is_exempt(env):
+def test_owner_signature_cannot_bypass_rules(env):
     guard, bot = env
     guard.store.set_signature("Boss", OWNER)
     run(_post(guard, msg(text="k.com", sig="Boss")))
+    assert "delete_message" in bot.names()
+
+def test_owner_name_is_not_resolved_from_channel_admins(env):
+    guard, _ = env
+
+    async def admins(_chat_id):
+        return [SimpleNamespace(
+            user=SimpleNamespace(id=OWNER, full_name="Boss", first_name="Boss", username=None),
+            custom_title=None,
+        )]
+
+    guard.bot.get_chat_administrators = admins
+    actor = run(guard.resolve(msg(sig="Boss")))
+    assert actor.kind == "unknown_signed" and actor.user_id is None
+
+
+def test_unsigned_channel_posts_can_be_blocked(env):
+    guard, bot = env
+    guard.store.settings["flags"]["block_channel_posts"] = True
+    run(_post(guard, msg(text="ordinary post")))
+    assert "delete_message" in bot.names()
+
+
+def test_signed_channel_posts_are_not_blocked_by_unsigned_post_rule(env):
+    guard, bot = env
+    guard.store.settings["flags"]["block_channel_posts"] = True
+    run(_post(guard, msg(text="ordinary post", sig="Member")))
     assert "delete_message" not in bot.names()
 
 

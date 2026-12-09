@@ -12,6 +12,7 @@ PROTECTION_FLAGS: dict[str, str] = {
     "anti_mass_mention": "Mass mentions",
     "anti_spam_hashtags": "Spammy hashtags",
     "block_forwards": "Block forwarded posts",
+    "block_channel_posts": "Block unsigned posts (sent as channel)",
     "block_gif": "Block GIFs",
     "block_stickers": "Block stickers",
     "block_video": "Block videos",

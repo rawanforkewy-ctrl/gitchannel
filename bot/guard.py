@@ -94,15 +94,17 @@ class Guard:
             return Actor("anonymous")
         key = d.normalize(sig).strip()
         uid = self.store.signatures.get(key)
+        if self.is_owner(uid):
+            return Actor("unknown_signed", None, sig)
         if uid is None:
-            # Best effort: match the signature against the live admin list.
+            # Signatures are editable text, so never use them to identify an owner.
             for member in await self._channel_admins(m.chat.id):
                 u = member.user
                 names = (u.full_name, u.first_name, u.username, getattr(member, "custom_title", None))
-                if any(n and d.normalize(n).strip() == key for n in names):
-                    if self.is_owner(u.id) or u.id in self.store.admins:
-                        uid = u.id
-                        break
+                if (not self.is_owner(u.id) and u.id in self.store.admins
+                        and any(n and d.normalize(n).strip() == key for n in names)):
+                    uid = u.id
+                    break
         if uid is None:
             return Actor("unknown_signed", None, sig)
         if self.is_owner(uid):

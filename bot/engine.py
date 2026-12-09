@@ -77,6 +77,9 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
     f = s["flags"]
     admin = actor.is_active_admin
 
+    if f.get("block_channel_posts") and not m.author_signature:
+        return Verdict("Unsigned post sent as channel")
+
     if f["block_empty"] and _is_empty(m):
         return Verdict("Empty message")
 

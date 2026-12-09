@@ -430,9 +430,10 @@ async def on_input(m: Message, state: FSMContext, guard: Guard, bot: Bot) -> Non
         return
     elif field.startswith("sig:") and guard.is_owner(uid) and text:
         target = int(field.split(":")[1])
-        st.set_signature(text, target)
-        st.audit(uid, "set_signature", target, None, text)
-        reply = f"✅ Posts signed <b>{html.escape(text)}</b> now belong to <code>{target}</code>."
+        if target in st.admins:
+            st.set_signature(text, target)
+            st.audit(uid, "set_signature", target, None, text)
+            reply = f"✅ Posts signed <b>{html.escape(text)}</b> now belong to <code>{target}</code>."
     if reply.startswith("✅"):
         st.audit(uid, f"setting:{field}", None, None, text[:200])
     await m.answer(reply[:4096])

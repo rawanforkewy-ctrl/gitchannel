@@ -32,7 +32,7 @@ Everything is managed here, in this private chat.
 /restrict <code>user_id</code> / /unrestrict <code>user_id</code>: freeze/restore an admin's rights
 /setright <code>user_id right on|off</code>: change one right (or use /panel, Admins)
 /rights <code>user_id</code>: show an admin's rights
-/setsignature <code>user_id signature</code>: map a post signature to an admin (or owner)
+/setsignature <code>user_id signature</code>: map a post signature to a registered admin
 /admins: list admins
 
 <b>Notes</b>
@@ -245,12 +245,12 @@ async def setsignature_cmd(m: Message, command: CommandObject, guard: Guard) -> 
     parts = (command.args or "").split(maxsplit=1)
     if len(parts) != 2 or not parts[0].lstrip("-").isdigit():
         await m.answer("Usage: /setsignature <code>user_id signature text</code>\n"
-                       "Use the exact name shown under that admin's posts. Works for owners too, "
-                       "so your own signed posts are recognised as yours.")
+                       "Use the exact name shown under that admin's posts. Owner signatures cannot "
+                       "be used for identity because channel signatures are not authenticated.")
         return
     uid, sig = int(parts[0]), parts[1].strip()
-    if uid not in guard.store.admins and not guard.is_owner(uid):
-        await m.answer("That user is not an admin or owner. /promote first.")
+    if uid not in guard.store.admins:
+        await m.answer("That user is not a registered admin. /promote first.")
         return
     guard.store.set_signature(sig, uid)
     guard.store.audit(m.from_user.id, "set_signature", uid, None, sig)

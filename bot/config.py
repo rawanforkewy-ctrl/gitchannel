@@ -33,6 +33,7 @@ class Config:
     webhook_path: str
     webhook_secret: str
     port: int
+    custom_emoji_set: str = "MonochromeEmoji"
 
     @property
     def use_webhook(self) -> bool:
@@ -80,4 +81,5 @@ class Config:
             webhook_path="/tg/" + secret[:24],
             webhook_secret=secret,
             port=int(os.environ.get("PORT", "8080")),
+            custom_emoji_set=os.environ.get("CUSTOM_EMOJI_SET", "MonochromeEmoji").strip() or "MonochromeEmoji",
         )

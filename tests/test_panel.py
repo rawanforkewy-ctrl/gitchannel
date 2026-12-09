@@ -13,6 +13,8 @@ from bot.constants import PROTECTION_FLAGS
 from bot.guard import Guard
 from bot.handlers import channel, commands, panel
 from bot.storage import Admin, Store
+from bot.access import install_private_access
+from bot.custom_emojis import replace_with_custom_emojis
 
 OWNER, ADMIN, STRANGER, CH = 1, 55, 77, -100123
 
@@ -78,6 +80,7 @@ def env(tmp_path, monkeypatch):
     guard = Guard(bot, store, cfg)
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
+    install_private_access(dp)
     for r in (channel.router, panel.router, commands.router):
         r._parent_router = None  # module-level routers: allow re-attaching per test
     dp.include_routers(channel.router, panel.router, commands.router)
@@ -112,6 +115,12 @@ def feed(dp, bot, *updates):
     asyncio.run(go())
 
 
+def test_custom_emojis_use_telegram_entities():
+    text = replace_with_custom_emojis("👋 جاهز ✅", {"👋": "123", "✅": "456"})
+    assert '<tg-emoji emoji-id="123">👋</tg-emoji>' in text
+    assert '<tg-emoji emoji-id="456">✅</tg-emoji>' in text
+
+
 def test_every_command_renders(env):
     dp, bot, guard, rec = env
     for cmd in ["/start", "/help", "/panel", "/stats", "/logs", "/check", "/admins", "/rights 55",
@@ -126,9 +135,10 @@ def test_every_command_renders(env):
 
 def test_stranger_blocked(env):
     dp, bot, guard, rec = env
-    feed(dp, bot, _msg(STRANGER, "/panel"), _cb(STRANGER, "f:block_gif"))
-    assert guard.store.settings["flags"]["block_gif"] is True
-    assert any("Admins and owner only" in t for t in rec.texts())
+    initial = guard.store.settings["flags"]["block_gif"]
+    feed(dp, bot, _msg(STRANGER, "/start"), _msg(STRANGER, "/panel"), _cb(STRANGER, "f:block_gif"))
+    assert guard.store.settings["flags"]["block_gif"] is initial
+    assert any("هذا البوت خاص بالمالك والمشرفين المختارين" in t for t in rec.texts())
 
 
 def test_admin_cannot_manage_admins(env):

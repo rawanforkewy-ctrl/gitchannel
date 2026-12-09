@@ -17,6 +17,8 @@ from .config import Config
 from .guard import Guard
 from .handlers import channel, commands, panel
 from .storage import Store
+from .access import install_private_access
+from .custom_emojis import CustomEmojiMiddleware, load_custom_emoji_map
 
 log = logging.getLogger("bot")
 
@@ -50,9 +52,12 @@ async def main() -> None:
     await store.start()
 
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
+    custom_emojis = await load_custom_emoji_map(bot, cfg.custom_emoji_set)
+    bot.session.middleware(CustomEmojiMiddleware(custom_emojis))
     guard = Guard(bot, store, cfg)
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
+    install_private_access(dp)
     dp.include_routers(channel.router, panel.router, commands.router)
     updates = dp.resolve_used_update_types()
 
