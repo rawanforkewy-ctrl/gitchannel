@@ -1,44 +1,24 @@
 """Private-chat commands. Channel posts carry no sender, so every management
-action happens here, in a DM with the bot, and targets the protected channel."""
+action happens here, in a DM with the bot."""
 from __future__ import annotations
 
 import html
+import json
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 
 from ..constants import DEFAULT_RIGHTS, TELEGRAM_RIGHTS
+from ..engine import Actor, evaluate
 from ..guard import Guard
+from ..i18n import help_text, t
+from ..icons import ic
 from ..storage import Admin
 from . import panel
 
 router = Router(name="commands")
 router.message.filter(F.chat.type == "private")
-
-HELP = """<b>Channel Guard</b>, protection for one Telegram channel.
-Everything is managed here, in this private chat.
-
-<b>General</b>
-/panel: control panel (all settings)
-/stats: statistics
-/logs: recent violations and audit log
-/check: verify the bot's own rights in the channel
-
-<b>Owner only</b>
-/emergency: toggle emergency mode
-/promote <code>user_id</code>: make someone a channel admin (posting only)
-/demote <code>user_id</code>: remove an admin completely (Telegram + bot)
-/restrict <code>user_id</code> / /unrestrict <code>user_id</code>: freeze/restore an admin's rights
-/setright <code>user_id right on|off</code>: change one right (or use /panel, Admins)
-/rights <code>user_id</code>: show an admin's rights
-/setsignature <code>user_id signature</code>: map a post signature to a registered admin
-/admins: list admins
-
-<b>Notes</b>
-• The bot can only change rights of admins it promoted itself.
-• Admins are not exempt from rules; only owners are.
-• Open a chat with the bot once (/start) to receive private alerts."""
 
 
 def _uid(arg: str | None) -> int | None:
@@ -46,88 +26,114 @@ def _uid(arg: str | None) -> int | None:
     return int(first) if first.lstrip("-").isdigit() else None
 
 
-def _rights_text(rights: dict) -> str:
-    on = [label for k, label in TELEGRAM_RIGHTS.items() if rights.get(k)]
-    return ", ".join(on) or "none"
+def _rights_text(rights: dict, lang: str) -> str:
+    return ", ".join(t(lang, f"r.{k}") for k in TELEGRAM_RIGHTS if rights.get(k)) or "-"
+
+
+def L(m: Message, guard: Guard) -> str:  # noqa: N802
+    return guard.lang(m.from_user.id)
+
+
+async def _deny(m: Message, guard: Guard, key: str) -> bool:
+    await m.answer(f"{ic('lock')} {t(L(m, guard), key)}")
+    return True
 
 
 async def _need_channel(m: Message, guard: Guard) -> bool:
     if not guard.channel_ids:
-        await m.answer("No protected channels yet. Add me to a channel as an administrator.")
+        await m.answer(f"{ic('warn')} {t(L(m, guard), 'no_channels')}")
         return True
     return False
 
 
-async def _need_owner(m: Message, guard: Guard) -> bool:
+async def _need_owner(m: Message, guard: Guard, channel: bool = True) -> bool:
     if not guard.is_owner(m.from_user.id):
-        await m.answer("⛔ Owner only.")
-        return True
-    return await _need_channel(m, guard)
+        return await _deny(m, guard, "deny.owner")
+    return channel and await _need_channel(m, guard)
 
 
 async def _need_staff(m: Message, guard: Guard) -> bool:
     if not guard.is_staff(m.from_user.id):
-        await m.answer("⛔ Admins and owner only.")
-        return True
+        return await _deny(m, guard, "deny.staff")
     return await _need_channel(m, guard)
 
 
 async def _rights_warning(guard: Guard) -> str:
-    missing_by_channel = []
-    for channel_id in guard.channel_ids:
-        missing = [right for right, ok in (await guard.bot_rights(channel_id, force=True)).items() if not ok]
-        if missing:
-            missing_by_channel.append(f"<code>{channel_id}</code>: {', '.join(missing)}")
-    if not missing_by_channel:
-        return ""
-    return ("\n\n⚠️ The bot itself is missing rights:\n" + "\n".join(missing_by_channel) + ". "
-            "Give it these rights in Channel → Administrators, or nothing can be enforced on Telegram.")
+    missing = []
+    for c in guard.channel_ids:
+        lost = [r for r, ok in (await guard.bot_rights(c, force=True)).items() if not ok]
+        if lost:
+            missing.append(f"<code>{c}</code>: {', '.join(lost)}")
+    return ("\n\n" + ic("warn") + " " + "\n".join(missing)) if missing else ""
 
 
+# ----------------------------------------------------------- everyone
 @router.message(CommandStart())
-async def start(m: Message) -> None:
-    await m.answer("👋 Channel Guard is running.\nAlerts will reach you here. Use /help to see the commands.")
+async def start(m: Message, guard: Guard) -> None:
+    await m.answer(f"{ic('shield')} {t(L(m, guard), 'start')}")
 
 
 @router.message(Command("help"))
-async def help_(m: Message) -> None:
-    await m.answer(HELP)
+async def help_(m: Message, guard: Guard) -> None:
+    await m.answer(help_text(L(m, guard)))
 
 
-@router.message(Command("panel", "settings"))
-async def panel_cmd(m: Message, guard: Guard) -> None:
-    if await _need_staff(m, guard):
-        return
-    await m.answer(panel.MAIN_TEXT, reply_markup=panel.main_kb())
+@router.message(Command("lang"))
+async def lang_cmd(m: Message, guard: Guard) -> None:
+    guard.store.set_lang(m.from_user.id, "en" if L(m, guard) == "ar" else "ar")
+    await m.answer(f"{ic('lang')} {t(L(m, guard), 'lang.set')}")
 
 
 @router.message(Command("stats"))
 async def stats_cmd(m: Message, guard: Guard) -> None:
     if not await _need_staff(m, guard):
-        await m.answer(panel.stats_text(guard))
+        await m.answer(panel.stats_text(guard, L(m, guard)))
 
 
 @router.message(Command("logs"))
 async def logs_cmd(m: Message, guard: Guard) -> None:
     if not await _need_staff(m, guard):
-        await m.answer(panel.violations_text(guard))
-        await m.answer(panel.audit_text(guard))
+        await m.answer(panel.violations_text(guard, L(m, guard)))
+        await m.answer(panel.audit_text(guard, L(m, guard)))
 
 
 @router.message(Command("check"))
 async def check_cmd(m: Message, guard: Guard) -> None:
     if await _need_staff(m, guard):
         return
-    channel_lines = []
-    for channel_id in guard.channel_ids:
-        rights = await guard.bot_rights(channel_id, force=True)
-        lines = [f"{'✅' if ok else '❌'} <code>{right}</code>" for right, ok in rights.items()]
-        channel_lines.append(f"<b>Channel <code>{channel_id}</code></b>\n" + "\n".join(lines))
+    blocks = []
+    for c in guard.channel_ids:
+        rights = await guard.bot_rights(c, force=True)
+        lines = [f"{ic.plain('ok' if ok else 'fail')} <code>{r}</code>" for r, ok in rights.items()]
+        blocks.append(f"{ic('channels')} <b>{html.escape(await guard.title(c))}</b> <code>{c}</code>\n" + "\n".join(lines))
     mode = "webhook" if guard.cfg.use_webhook else "polling"
-    await m.answer(
-        "\n\n".join(channel_lines)
-        + f"\n\nMode: {mode} | admins: {len(guard.store.admins)} | words: {len(guard.store.words)}"
-    )
+    await m.answer("\n\n".join(blocks) + f"\n\n{ic('info')} {mode} · admins {len(guard.store.admins)} · "
+                   f"words {len(guard.store.words)} · owners {len(guard.owner_ids)}")
+
+
+# ------------------------------------------------------------- owners
+@router.message(Command("panel", "settings"))
+async def panel_cmd(m: Message, guard: Guard) -> None:
+    if not await _need_owner(m, guard, channel=False):
+        text, kb = panel.main_view(guard, L(m, guard))
+        await m.answer(text, reply_markup=kb)
+
+
+@router.message(Command("test"))
+async def test_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
+    """Dry run: which rule would this content break? Nothing is deleted."""
+    if await _need_owner(m, guard, channel=False):
+        return
+    lang = L(m, guard)
+    target = m.reply_to_message
+    if target is None and command.args:
+        target = m.model_copy(update={"text": command.args, "entities": None, "reply_to_message": None})
+    if target is None:
+        await m.answer(t(lang, "test.usage"))
+        return
+    v = evaluate(target, Actor("anonymous"), guard.store, None)
+    await m.answer(f"{ic('fail')} {t(lang, 'test.hit', v=html.escape(v.label(lang)))}" if v
+                   else f"{ic('ok')} {t(lang, 'test.clean')}")
 
 
 @router.message(Command("emergency"))
@@ -136,34 +142,71 @@ async def emergency_cmd(m: Message, guard: Guard) -> None:
         return
     on = not guard.store.settings["emergency_mode"]
     results = await guard.set_emergency(on, m.from_user.id, "Manual /emergency")
-    await m.answer(panel.emergency_report(on, results) + await _rights_warning(guard))
+    await m.answer(panel.emergency_report(on, results, L(m, guard)) + await _rights_warning(guard))
 
 
 @router.message(Command("admins"))
 async def admins_cmd(m: Message, guard: Guard) -> None:
-    if not await _need_staff(m, guard):
-        await m.answer(panel.admins_text(guard), reply_markup=panel.admins_kb(guard))
+    if not await _need_owner(m, guard, channel=False):
+        lang = L(m, guard)
+        await m.answer(panel.admins_text(guard, lang), reply_markup=panel.admins_kb(guard, lang))
+
+
+@router.message(Command("channels"))
+async def channels_cmd(m: Message, guard: Guard) -> None:
+    if not await _need_owner(m, guard, channel=False):
+        text, kb = panel.section(guard, "channels", L(m, guard))
+        await m.answer(text, reply_markup=kb)
+
+
+@router.message(Command("backup"))
+async def backup_cmd(m: Message, guard: Guard) -> None:
+    if not await _need_owner(m, guard, channel=False):
+        await panel.send_backup(guard, m, L(m, guard))
+
+
+@router.message(Command("restore"))
+async def restore_cmd(m: Message, guard: Guard, bot: Bot) -> None:
+    if await _need_owner(m, guard, channel=False):
+        return
+    lang = L(m, guard)
+    doc = (m.reply_to_message.document if m.reply_to_message else None) or m.document
+    if doc is None or (doc.file_size or 0) > 5_000_000:
+        await m.answer(f"{ic('fail')} {t(lang, 'backup.bad')}")
+        return
+    try:
+        data = json.loads((await bot.download(doc)).read().decode("utf-8"))
+        # Only primary owners may bring in owners.
+        if not guard.is_primary(m.from_user.id):
+            data["co_owners"] = []
+        a, w, o = guard.store.import_backup(data, m.from_user.id)
+    except (ValueError, KeyError, TypeError):
+        await m.answer(f"{ic('fail')} {t(lang, 'backup.bad')}")
+        return
+    guard.store.audit(m.from_user.id, "restore_backup", None, True, f"{a} admins, {w} words, {o} owners")
+    await m.answer(f"{ic('ok')} {t(lang, 'backup.restored', a=a, w=w, o=o)}")
 
 
 @router.message(Command("promote"))
 async def promote_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
     if await _need_owner(m, guard):
         return
+    lang = L(m, guard)
     uid = _uid(command.args)
-    if uid is None:
-        await m.answer("Usage: /promote <code>user_id</code>")
+    if uid is None or uid <= 0:
+        await m.answer("/promote <code>user_id</code>")
         return
     if guard.is_owner(uid):
-        await m.answer("That is an owner.")
+        await m.answer(f"{ic('owners')} {uid}")
         return
     name = ""
-    try:
-        member = await m.bot.get_chat_member(guard.channel_id, uid)
-        name = member.user.full_name
-    except Exception:  # noqa: BLE001 - name is cosmetic
-        pass
-    existing = guard.store.admins.get(uid)
-    a = existing or Admin(uid, name, dict(DEFAULT_RIGHTS), False, m.from_user.id, m.date.timestamp())
+    for c in guard.channel_ids:
+        try:
+            name = (await m.bot.get_chat_member(c, uid)).user.full_name
+            break
+        except Exception:  # noqa: BLE001,S112 - the name is cosmetic
+            continue
+    a = guard.store.admins.get(uid) or Admin(uid, name, dict(DEFAULT_RIGHTS), False, m.from_user.id, m.date.timestamp())
     a.name = name or a.name
     a.restricted = False
     guard.store.save_admin(a)
@@ -171,10 +214,9 @@ async def promote_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
     guard.store.audit(m.from_user.id, "promote", uid, ok, resp)
     who = html.escape(a.name or str(uid))
     if ok:
-        await m.answer(f"✅ <b>{who}</b> is now an admin with: {_rights_text(a.rights)}.\nChange rights in /panel → Admins.")
+        await m.answer(f"{ic('ok')} <b>{who}</b>: {_rights_text(a.rights, lang)}")
     else:
-        await m.answer(f"⚠️ Saved in the bot, but Telegram refused: <code>{html.escape(resp)}</code>\n"
-                       "The user must be subscribed to the channel." + await _rights_warning(guard))
+        await m.answer(f"{ic('warn')} {t(lang, 'refused', r=html.escape(resp))}" + await _rights_warning(guard))
 
 
 @router.message(Command("demote"))
@@ -183,80 +225,118 @@ async def demote_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
         return
     uid = _uid(command.args)
     if uid is None:
-        await m.answer("Usage: /demote <code>user_id</code>")
+        await m.answer("/demote <code>user_id</code>")
         return
     ok, resp = await guard.demote_admin(uid, m.from_user.id, "Manual /demote")
-    await m.answer("✅ Demoted on Telegram and removed from the bot." if ok else
-                   f"Removed from the bot. Telegram refused: <code>{html.escape(resp)}</code>"
-                   + await _rights_warning(guard))
+    await m.answer(f"{ic('ok')} {uid}" if ok else
+                   f"{ic('warn')} {t(L(m, guard), 'refused', r=html.escape(resp))}" + await _rights_warning(guard))
 
 
 @router.message(Command("restrict", "unrestrict"))
 async def restrict_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
     if await _need_owner(m, guard):
         return
+    lang = L(m, guard)
     uid = _uid(command.args)
     a = guard.store.admins.get(uid) if uid else None
     if a is None:
-        await m.answer(f"Usage: /{command.command} <code>user_id</code> (must be a registered admin)")
+        await m.answer(f"/{command.command} <code>user_id</code>")
         return
     if command.command == "restrict":
         ok, resp = await guard.restrict_admin(a, m.from_user.id, "Manual /restrict")
-        text = "🧊 Rights frozen (still listed as admin)."
+        text = f"{ic('frozen')} {t(lang, 'admin.status_frozen')}"
     else:
         ok, resp = await guard.unrestrict_admin(a, m.from_user.id, "Manual /unrestrict")
-        text = f"✅ Restored: {_rights_text(a.rights)}."
-    await m.answer(text if ok else f"{text}\n⚠️ Telegram refused: <code>{html.escape(resp)}</code>")
+        text = f"{ic('ok')} {_rights_text(a.rights, lang)}"
+    await m.answer(text if ok else f"{text}\n{ic('warn')} {t(lang, 'refused', r=html.escape(resp))}")
 
 
 @router.message(Command("setright"))
 async def setright_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
     if await _need_owner(m, guard):
         return
+    lang = L(m, guard)
     parts = (command.args or "").split()
-    keys = "\n".join(f"<code>{k}</code>: {v}" for k, v in TELEGRAM_RIGHTS.items())
     if len(parts) != 3 or not parts[0].isdigit() or parts[1] not in TELEGRAM_RIGHTS or parts[2] not in ("on", "off"):
-        await m.answer("Usage: /setright <code>user_id right on|off</code>\n\n" + keys)
+        await m.answer("/setright <code>user_id right on|off</code>\n\n" +
+                       "\n".join(f"<code>{k}</code> {t(lang, 'r.' + k)}" for k in TELEGRAM_RIGHTS))
         return
     a = guard.store.admins.get(int(parts[0]))
     if a is None:
-        await m.answer("Not a registered admin. /promote first.")
+        await m.answer("/promote")
         return
     ok, resp = await panel.set_right(guard, a, parts[1], parts[2] == "on", m.from_user.id)
-    await m.answer(f"Rights: {_rights_text(a.rights)}" + ("" if ok else f"\n⚠️ {html.escape(resp)}"))
+    await m.answer(_rights_text(a.rights, lang) + ("" if ok else f"\n{ic('warn')} {html.escape(resp)}"))
 
 
 @router.message(Command("rights"))
 async def rights_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
-    if await _need_staff(m, guard):
+    if await _need_owner(m, guard, channel=False):
         return
     uid = _uid(command.args)
     a = guard.store.admins.get(uid) if uid else None
     if a is None:
-        await m.answer("Usage: /rights <code>user_id</code> (registered admin)")
+        await m.answer("/rights <code>user_id</code>")
         return
-    await m.answer(panel.admin_detail_text(guard, a))
+    lang = L(m, guard)
+    await m.answer(panel.admin_detail_text(guard, a, lang), reply_markup=panel.admin_detail_kb(a, lang))
 
 
 @router.message(Command("setsignature"))
 async def setsignature_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
-    if await _need_owner(m, guard):
+    if await _need_owner(m, guard, channel=False):
         return
     parts = (command.args or "").split(maxsplit=1)
-    if len(parts) != 2 or not parts[0].lstrip("-").isdigit():
-        await m.answer("Usage: /setsignature <code>user_id signature text</code>\n"
-                       "Use the exact name shown under that admin's posts. Owner signatures cannot "
-                       "be used for identity because channel signatures are not authenticated.")
+    if len(parts) != 2 or not parts[0].isdigit():
+        await m.answer("/setsignature <code>user_id signature</code>")
         return
     uid, sig = int(parts[0]), parts[1].strip()
     if uid not in guard.store.admins:
-        await m.answer("That user is not a registered admin. /promote first.")
+        await m.answer("/promote")
         return
     guard.store.set_signature(sig, uid)
     guard.store.audit(m.from_user.id, "set_signature", uid, None, sig)
-    await m.answer(f"✅ Posts signed <b>{html.escape(sig)}</b> now belong to <code>{uid}</code>.")
+    await m.answer(f"{ic('ok')} <b>{html.escape(sig)}</b> → <code>{uid}</code>")
+
+
+# ------------------------------------------------------- primary owner
+async def add_owner(m: Message, guard: Guard, uid: int) -> None:
+    lang = L(m, guard)
+    name = ""
+    try:
+        name = (await m.bot.get_chat(uid)).full_name or ""
+    except Exception:  # noqa: BLE001 - only works if they started the bot; name is cosmetic
+        pass
+    guard.store.add_co_owner(uid, name, m.from_user.id)
+    guard.store.audit(m.from_user.id, "add_owner", uid, True, name)
+    await m.answer(panel.owners_text(guard, lang), reply_markup=panel.owners_kb(guard, lang))
+
+
+@router.message(Command("addowner"))
+async def addowner_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
+    if not guard.is_primary(m.from_user.id):
+        await _deny(m, guard, "deny.primary")
+        return
+    uid = _uid(command.args)
+    if uid is None or uid <= 0:
+        await m.answer("/addowner <code>user_id</code>")
+        return
+    await add_owner(m, guard, uid)
+
+
+@router.message(Command("delowner"))
+async def delowner_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
+    if not guard.is_primary(m.from_user.id):
+        await _deny(m, guard, "deny.primary")
+        return
+    uid = _uid(command.args)
+    if uid is None or not guard.store.remove_co_owner(uid):
+        await m.answer("/delowner <code>user_id</code>")
+        return
+    guard.store.audit(m.from_user.id, "remove_owner", uid, True)
+    await m.answer(f"{ic('ok')} {t(L(m, guard), 'owners.removed')}")
 
 
 @router.message(Command("cancel"))
-async def cancel_cmd(m: Message) -> None:
-    await m.answer("Nothing to cancel.")
+async def cancel_cmd(m: Message, guard: Guard) -> None:
+    await m.answer(t(L(m, guard), "nothing_cancel"))

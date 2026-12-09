@@ -15,13 +15,26 @@ _INVISIBLE = dict.fromkeys(
 )
 _ARABIC_DIACRITICS = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭـ]")
 _ARABIC_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
-_KASRA_LETTERS = str.maketrans({
-    "ك": "k", "س": "s", "ر": "r", "ه": "h", "ا": "a", "أ": "a", "إ": "a", "آ": "a",
-    "ٱ": "a", "ي": "y", "ى": "y", "ئ": "y", "ن": "n", "و": "w", "ؤ": "w", "ل": "l",
+# Letter classes for the kasra detector. Every Arabic/Latin spelling of the
+# same sound maps to one class letter, then the word's class skeleton must
+# match a known spelling *exactly* (no fuzzy matching: that flagged "شكرا").
+_KASRA_CLASSES = str.maketrans({
+    "ك": "K", "k": "K", "c": "K", "q": "K",
+    "س": "S", "ص": "S", "s": "S",
+    "ر": "R", "r": "R",
+    "ه": "H", "h": "H",  # ة is already folded to ه
+    "ا": "A", "ت": "T", "t": "T", "ي": "Y", "ن": "N", "n": "N",
+    "و": "W", "ف": "F", "ب": "B", "ل": "L",
+    "a": "v", "e": "v", "i": "v", "o": "v", "u": "v", "y": "v",
 })
-_KASRA_SEPARATORS = re.compile(r"[\W_]+")
-_KASRA_LINE_BREAKS = re.compile(r"[\r\n]+")
-_KASRA_TARGETS = ("ksrh", "ksra", "kasra", "kasrah", "ksrah", "kyrna")
+_KASRA_WORD = re.compile(
+    r"(?:[WF]?(?:B?AL|LL|[BL])?)"            # Arabic prefixes: و ف ب ل ال لل وال بال
+    r"(?:Kv?Sv?R(?:H|AT|vH?|vT)"              # كسرة كسرات kasra kasrah ksrh ksra kasrat
+    r"|K[Yv]RN[Av]"                           # كيرنا kyrna
+    r"|K[Yv]RH)"                              # كيره
+)
+_HAS_K = re.compile("[كkcq]")
+_LETTERS_ONLY = re.compile(r"[^\w]|[\d_]")
 
 
 def normalize(text: str) -> str:
@@ -35,60 +48,79 @@ def normalize_words(text: str) -> str:
     return _ARABIC_DIACRITICS.sub("", normalize(text)).translate(_ARABIC_MAP)
 
 
+def _kasra_skeleton(letters: str) -> str:
+    out: list[str] = []
+    for ch in letters.translate(_KASRA_CLASSES):
+        if not out or out[-1] != ch:  # "كككسسرة" -> one K, one S
+            out.append(ch)
+    return "".join(out)
+
+
 def contains_kasra(text: str) -> bool:
-    """Detect close Arabic/Latin spellings, including inserted separators."""
-    normalized = _KASRA_LINE_BREAKS.sub("", normalize_words(text))
-    if not any(char in normalized for char in ("ك", "k")) or not any(char in normalized for char in ("ر", "r")):
+    """Whole-word match of "كسرة" and its disguises: separators inside the
+    word (ك.س.ر.ة, كسـ،ـرة, k-s-r-a), spaced or line-split letters (ك س ر ة),
+    repeated letters, mixed scripts, Arabic prefixes (الكسرة, والكسرات).
+    Ordinary words that merely contain similar letters are never matched."""
+    norm = normalize_words(text)
+    if not _HAS_K.search(norm):
         return False
-    tokens = [t for t in _KASRA_SEPARATORS.split(normalized.translate(_KASRA_LETTERS)) if t]
-
-    def close_match(value: str) -> bool:
-        for target in _KASRA_TARGETS:
-            min_len, max_len = len(target) - 1, len(target) + 1
-            for start in range(len(value)):
-                for size in range(min_len, max_len + 1):
-                    end = start + size
-                    if end <= len(value) and _within_one_edit(value[start:end], target):
-                        return True
-        return False
-
-    if any(close_match(token) for token in tokens):
-        return True
-
-    # Also join nearby short chunks such as "ك س ر ة" without merging words.
-    for start, token in enumerate(tokens):
-        if len(token) > 2:
-            continue
-        joined = ""
-        for part in tokens[start:start + 5]:
-            if len(part) > 2:
-                break
-            joined += part
-            if close_match(joined):
+    words = [_LETTERS_ONLY.sub("", w) for w in norm.split()]
+    words = [w for w in words if w]
+    for i, w in enumerate(words):
+        if len(w) > 3:
+            # A long word can only match on its own, and only if it has a K.
+            if len(w) <= 12 and _HAS_K.search(w) and _KASRA_WORD.fullmatch(_kasra_skeleton(w)):
                 return True
+            continue
+        # Short fragment: alone, or re-joined with the next short ones ("ك س ر ة", "كس رة").
+        joined = w
+        for nxt in words[i + 1:i + 4]:
+            if len(nxt) > 3:
+                break
+            joined += nxt
+            if _HAS_K.search(joined) and _KASRA_WORD.fullmatch(_kasra_skeleton(joined)):
+                return True
+    return False
+    for i, w in enumerate(words):
+        if _KASRA_WORD.fullmatch(_kasra_skeleton(w)):
+            return True
+        # Re-join a run of short fragments: "ك س ر ة", "كس رة", "كسر ة".
+        if len(w) <= 3:
+            joined = w
+            for nxt in words[i + 1:i + 4]:
+                if len(nxt) > 3:
+                    break
+                joined += nxt
+                if _KASRA_WORD.fullmatch(_kasra_skeleton(joined)):
+                    return True
     return False
 
 
-def _within_one_edit(left: str, right: str) -> bool:
-    if abs(len(left) - len(right)) > 1:
-        return False
-    i = j = edits = 0
-    while i < len(left) and j < len(right):
-        if left[i] == right[j]:
-            i += 1
-            j += 1
-            continue
-        edits += 1
-        if edits > 1:
-            return False
-        if len(left) == len(right):
-            i += 1
-            j += 1
-        elif len(left) > len(right):
-            i += 1
-        else:
-            j += 1
-    return edits + (len(left) - i) + (len(right) - j) <= 1
+# ------------------------------------------------------------ raid posts
+# Severe insults (after normalize_words: no diacritics, unified alef/yaa/taa).
+_PROFANITY = re.compile(
+    r"(?<!\w)(?:كس\s*(?:ام|اخت|ال)\w*|كسمك\w*|كسختك\w*|كسامك\w*|[ا]?نيج\w*|منيو[كج]\w*|قحبه|[گك]حبه|"
+    r"عرص\w*|ابن\s+(?:القحبه|الكلب|الزانيه)|طيز\w*|زب(?:ي|ك|كم)?)(?!\w)"
+)
+_RAID_MARKERS = (
+    re.compile(r"(?<![a-z])team\s+[a-z0-9_]{2,}|(?<!\w)تيم\s+\w+"),
+    re.compile(r"(?<![a-z])hack(?:ed|er|ers|ing)?(?![a-z])|(?<!\w)(?:تهكير|اختراق|مخترق|هكر|هكرز|تم\s+السيطره)(?!\w)"),
+    re.compile(r"(?<![a-z])(?:t\.me|telegram\.me)/|(?<!\w)@[a-z0-9_]{4,}"),
+    re.compile(r"don.?t\s+play\s+with\s+us|(?<![a-z])owned(?![a-z])|(?<![a-z])by\s+@?[a-z0-9_]{3,}"),
+)
+
+
+def contains_profanity(text: str) -> bool:
+    return bool(_PROFANITY.search(normalize_words(text)))
+
+
+def raid_score(text: str) -> int:
+    """Signs of a raid ("كسرة") post: insults, a team name, hacking words,
+    a Telegram handle/link, typical taunts. 3+ is treated as a raid."""
+    n = normalize_words(text)
+    score = 2 if _PROFANITY.search(n) else 0
+    score += sum(1 for r in _RAID_MARKERS if r.search(n))
+    return score
 
 
 # ---------------------------------------------------------------------- links

@@ -1,6 +1,5 @@
 """End-to-end flow against a fake Telegram bot (no network)."""
 import asyncio
-import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,16 +21,22 @@ OWNER = 1
 class FakeBot:
     def __init__(self):
         self.calls = []
+        self.live_admins = []  # what get_chat_administrators returns
 
     def __getattr__(self, name):
         async def call(*a, **k):
             self.calls.append((name, a, k))
             if name == "get_chat_administrators":
-                return []
+                return self.live_admins
         return call
+
 
     def names(self):
         return [c[0] for c in self.calls]
+
+
+def member(uid, name, title=None):
+    return SimpleNamespace(user=SimpleNamespace(id=uid, full_name=name, first_name=name), custom_title=title)
 
 
 def msg(mid=1, text=None, sig=None, chat_id=CH, **extra):
@@ -85,6 +90,7 @@ def test_admin_protection_exemption_bypasses_all_rules_and_persists(env):
     admin = Admin(55, "Ali", protection_exempt=True)
     guard.store.save_admin(admin)
     guard.store.set_signature("Ali", 55)
+    bot.live_admins = [member(55, "Ali")]
 
     run(_post(guard, msg(text="k.com", sig="Ali")))
     assert "delete_message" not in bot.names()
@@ -92,7 +98,9 @@ def test_admin_protection_exemption_bypasses_all_rules_and_persists(env):
     from bot.engine import Actor, evaluate_edit
 
     edited = msg(mid=7, text="modified", sig="Ali", edit_date=int(time.time()))
-    assert evaluate_edit(edited, Actor("admin", 55), guard.store) is None
+    assert evaluate_edit(edited, Actor("admin", 55, verified=True), guard.store) is None
+    # Not verified by the live admin list -> no exemption.
+    assert evaluate_edit(edited, Actor("admin", 55), guard.store) is not None
 
     reopened = Store(guard.cfg.db_path)
     assert reopened.admins[55].protection_exempt
@@ -103,6 +111,7 @@ def test_added_channel_is_protected(env):
     update = SimpleNamespace(
         chat=SimpleNamespace(id=CH2, type="channel", title="Second"),
         new_chat_member=SimpleNamespace(status="administrator"),
+        from_user=SimpleNamespace(id=OWNER),
     )
     run(on_membership(update, guard, bot))
 
@@ -224,15 +233,6 @@ def test_seed_import(tmp_path):
     assert store2.admins[9].restricted and store2.signatures["zed"] == 9
     assert store2.words == ["bomb"] and store2.stats["deleted"] == 5 and store2.bound_channel == CH
     assert store2.channels == {CH, CH2}
-
-
-def test_real_seed_loads(tmp_path):
-    seed = Path(__file__).parent.parent / "seed" / "seed.json"
-    if not seed.exists():
-        pytest.skip("no seed")
-    store = Store(tmp_path / "r.db")
-    store.import_seed(json.loads(seed.read_text("utf-8")))
-    assert len(store.words) > 200 and len(store.admins) == 4
 
 
 def test_railway_config(monkeypatch, tmp_path):

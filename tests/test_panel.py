@@ -1,38 +1,65 @@
 """Drive the panel and commands through the real aiogram dispatcher with the
-network layer replaced, to catch HTML/markup errors and broken buttons."""
+network layer replaced: catches HTML errors, broken buttons and permission
+holes."""
 import asyncio
+import io
+import json
+import re
 import time
 
 import pytest
 from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
+from aiogram.types import Update, User
 
+from bot.access import install_private_access
 from bot.config import Config
-from bot.constants import PROTECTION_FLAGS
+from bot.constants import PROTECTION_FLAGS, RULE_GROUPS
 from bot.guard import Guard
 from bot.handlers import channel, commands, panel
 from bot.storage import Admin, Store
-from bot.access import install_private_access
-from bot.custom_emojis import replace_button_custom_emojis, replace_with_custom_emojis
 
-OWNER, ADMIN, STRANGER, CH = 1, 55, 77, -100123
+OWNER, CO, ADMIN, STRANGER, CH = 1, 2, 55, 77, -100123
+TAGS = {"b", "i", "code", "pre", "a", "u", "s", "tg-emoji"}
+
+
+def check_html(text: str):
+    stack = []
+    for m in re.finditer(r"<(/?)([a-zA-Z-]+)[^>]*>|<", text):
+        if m.group(0) == "<":
+            raise AssertionError(f"raw '<' in: {text[:200]}")
+        closing, tag = m.group(1), m.group(2).lower()
+        assert tag in TAGS, f"bad tag {tag} in {text[:200]}"
+        if closing:
+            assert stack and stack.pop() == tag, f"unbalanced in {text[:200]}"
+        else:
+            stack.append(tag)
+    assert not stack, f"unclosed {stack} in {text[:200]}"
 
 
 class Recorder:
     def __init__(self):
         self.sent: list[tuple[str, dict]] = []
+        self.files: dict[str, bytes] = {}
 
-    async def __call__(self, bot, method, request_timeout=None):
+    async def __call__(self, bot, method):
         name = type(method).__name__
         data = method.model_dump(exclude_none=True)
-        # Every outgoing text must be valid Telegram HTML.
-        for key in ("text", "caption"):
-            if isinstance(data.get(key), str):
-                _check_html(data[key])
+        if name != "AnswerCallbackQuery":
+            for key in ("text", "caption"):
+                if isinstance(data.get(key), str):
+                    check_html(data[key])
+        if name == "SendDocument":
+            self.files["last"] = method.document.data
         self.sent.append((name, data))
         if name == "GetMe":
             return User(id=999, is_bot=True, first_name="b", username="b")
+        if name in ("GetChatAdministrators",):
+            return []
+        if name == "GetChat":
+            from types import SimpleNamespace
+            return SimpleNamespace(title="Chan", full_name="Co")
         if name == "GetChatMember":
             from aiogram.types import ChatMemberAdministrator
             return ChatMemberAdministrator(
@@ -48,35 +75,27 @@ class Recorder:
         return True
 
     def texts(self):
-        return [d.get("text") or d.get("caption") or "" for n, d in self.sent if n in ("SendMessage", "EditMessageText", "SendDocument")]
+        return [d.get("text") or d.get("caption") or "" for n, d in self.sent
+                if n in ("SendMessage", "EditMessageText", "SendDocument")]
 
-
-def _check_html(text: str):
-    """Minimal validator: tags must balance and '<' must start a known tag."""
-    import re
-    stack = []
-    for m in re.finditer(r"<(/?)([a-zA-Z]+)[^>]*>|<", text):
-        if m.group(0) == "<":
-            raise AssertionError(f"raw '<' in: {text[:200]}")
-        closing, tag = m.group(1), m.group(2).lower()
-        assert tag in ("b", "i", "code", "pre", "a", "u", "s"), f"bad tag {tag} in {text[:200]}"
-        if closing:
-            assert stack and stack.pop() == tag, f"unbalanced in {text[:200]}"
-        else:
-            stack.append(tag)
-    assert not stack, f"unclosed {stack} in {text[:200]}"
+    def popups(self):
+        return [d.get("text", "") for n, d in self.sent if n == "AnswerCallbackQuery"]
 
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     rec = Recorder()
     monkeypatch.setattr(Bot, "__call__", lambda self, method, request_timeout=None: rec(self, method))
+
+    async def fake_download(self, file, *a, **k):
+        return io.BytesIO(rec.files.get("upload") or rec.files["last"])
+    monkeypatch.setattr(Bot, "download", fake_download)
     cfg = Config("123456:ABCdefGhIJKlmNoPQRstuVWXyz0123456789", frozenset({OWNER}), CH, tmp_path / "b.db",
                  tmp_path / "x", "INFO", "", "/tg/x", "s", 0)
-    from aiogram.client.default import DefaultBotProperties
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
     store = Store(cfg.db_path)
     store.save_admin(Admin(ADMIN, "Ali <script>"))
+    store.add_co_owner(CO, "Co", OWNER)
     guard = Guard(bot, store, cfg)
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
@@ -87,23 +106,23 @@ def env(tmp_path, monkeypatch):
     return dp, bot, guard, rec
 
 
-_uid = iter(range(1, 10**6))
+_n = iter(range(1, 10**6))
 
 
-def _msg(user, text=None, **extra):
-    m = {"message_id": next(_uid), "date": int(time.time()), "chat": {"id": user, "type": "private"},
+def msg(user, text=None, **extra):
+    m = {"message_id": next(_n), "date": int(time.time()), "chat": {"id": user, "type": "private"},
          "from": {"id": user, "is_bot": False, "first_name": "U"}}
     if text is not None:
         m["text"] = text
         if text.startswith("/"):
             m["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
     m.update(extra)
-    return Update.model_validate({"update_id": next(_uid), "message": m})
+    return Update.model_validate({"update_id": next(_n), "message": m})
 
 
-def _cb(user, data):
-    return Update.model_validate({"update_id": next(_uid), "callback_query": {
-        "id": str(next(_uid)), "chat_instance": "c", "data": data,
+def cb(user, data):
+    return Update.model_validate({"update_id": next(_n), "callback_query": {
+        "id": str(next(_n)), "chat_instance": "c", "data": data,
         "from": {"id": user, "is_bot": False, "first_name": "U"},
         "message": {"message_id": 1, "date": int(time.time()), "chat": {"id": user, "type": "private"}, "text": "x"}}})
 
@@ -115,63 +134,72 @@ def feed(dp, bot, *updates):
     asyncio.run(go())
 
 
-def test_custom_emojis_use_telegram_entities():
-    text = replace_with_custom_emojis("👋 جاهز ✅", {"👋": "123", "✅": "456"})
-    assert '<tg-emoji emoji-id="123">👋</tg-emoji>' in text
-    assert '<tg-emoji emoji-id="456">✅</tg-emoji>' in text
-
-
-def test_custom_emojis_use_inline_button_icons():
-    button = InlineKeyboardButton(text="🛡️ All protections", callback_data="toggle")
-    markup = InlineKeyboardMarkup(inline_keyboard=[[button]])
-
-    replace_button_custom_emojis(markup, {"🛡": "123"})
-
-    assert button.text == "All protections"
-    assert button.icon_custom_emoji_id == "123"
-
-
-def test_every_command_renders(env):
+def test_every_command_renders_both_languages(env):
     dp, bot, guard, rec = env
-    for cmd in ["/start", "/help", "/panel", "/stats", "/logs", "/check", "/admins", "/rights 55",
-                "/setright", "/setright 55 can_pin_messages on", "/setsignature 55 Ali", "/promote 66",
-                "/restrict 55", "/unrestrict 55", "/emergency", "/emergency", "/demote 66", "/promote"]:
-        feed(dp, bot, _msg(OWNER, cmd))
+    cmds = ["/start", "/help", "/panel", "/stats", "/logs", "/check", "/admins", "/channels", f"/rights {ADMIN}",
+            "/setright", f"/setright {ADMIN} can_pin_messages on", f"/setsignature {ADMIN} Ali", "/promote 66",
+            f"/restrict {ADMIN}", f"/unrestrict {ADMIN}", "/emergency", "/emergency", "/demote 66", "/promote",
+            "/test hello k.xx", "/test مرحبا", "/backup", "/cancel"]
+    for _ in range(2):
+        for c in cmds:
+            feed(dp, bot, msg(OWNER, c))
+        feed(dp, bot, msg(OWNER, "/lang"))
     assert guard.store.admins[ADMIN].rights["can_pin_messages"] is True
     assert guard.store.signatures["ali"] == ADMIN
     assert 66 not in guard.store.admins
-    assert len(rec.texts()) >= 18
+    texts = rec.texts()
+    assert any("Control panel" in x for x in texts) and any("لوحة التحكم" in x for x in texts)
+    assert any("Would be deleted" in x or "راح ينحذف" in x for x in texts)
 
 
-def test_stranger_blocked(env):
+def test_stranger_gets_one_refusal_only(env):
     dp, bot, guard, rec = env
-    initial = guard.store.settings["flags"]["block_gif"]
-    feed(dp, bot, _msg(STRANGER, "/start"), _msg(STRANGER, "/panel"), _cb(STRANGER, "f:block_gif"))
-    assert guard.store.settings["flags"]["block_gif"] is initial
-    assert any("هذا البوت خاص بالمالك والمشرفين المختارين" in t for t in rec.texts())
+    feed(dp, bot, msg(STRANGER, "/panel"), msg(STRANGER, "/panel"), msg(STRANGER, "/start"), cb(STRANGER, "f:block_gif"))
+    assert guard.store.settings["flags"]["block_gif"] is True
+    assert sum("خاص" in x for x in rec.texts()) == 1
 
 
-def test_admin_cannot_manage_admins(env):
+def test_admins_are_read_only(env):
+    """The people the bot polices must not be able to switch it off."""
     dp, bot, guard, rec = env
-    feed(dp, bot, _cb(ADMIN, f"ax:{ADMIN}:dem"), _cb(ADMIN, "in:admin_id"),
-         _msg(ADMIN, str(ADMIN)), _msg(ADMIN, "/promote 5"))
-    assert ADMIN in guard.store.admins and 5 not in guard.store.admins
-    assert not any(n == "SendMessage" and d.get("reply_markup", {}).get("inline_keyboard") for n, d in rec.sent)
+    feed(dp, bot, msg(ADMIN, "/panel"), cb(ADMIN, "f:block_links"), cb(ADMIN, "em:toggle"),
+         cb(ADMIN, "in:alert_chat"), cb(ADMIN, f"ab:{ADMIN}"), msg(ADMIN, "/promote 5"), msg(ADMIN, "/test x"))
+    assert guard.store.settings["flags"]["block_links"] is True
+    assert guard.store.settings["emergency_mode"] is False
+    assert not guard.store.admins[ADMIN].protection_exempt
+    assert 5 not in guard.store.admins
+    feed(dp, bot, msg(ADMIN, "/stats"), msg(ADMIN, "/check"))
+    assert any("Statistics" in x or "الإحصائيات" in x for x in rec.texts())
+
+
+def test_co_owner_powers_and_limits(env):
+    dp, bot, guard, rec = env
+    feed(dp, bot, cb(CO, "f:block_video"), msg(CO, "/addowner 9"), cb(CO, "in:owner_add"), cb(CO, f"o:del:{CO}"))
+    assert guard.store.settings["flags"]["block_video"] is True  # can configure
+    assert 9 not in guard.store.co_owners and CO in guard.store.co_owners  # cannot manage owners
+    feed(dp, bot, msg(OWNER, "/addowner 9"), msg(OWNER, f"/delowner {CO}"))
+    assert 9 in guard.store.co_owners and CO not in guard.store.co_owners
+    assert guard.is_owner(9) and not guard.is_primary(9)
 
 
 def test_all_buttons(env):
     dp, bot, guard, rec = env
-    sections = ["p:main", "p:prot", "p:img", "p:en", "p:pun", "p:em", "p:words", "p:set", "p:admins",
-                f"a:{ADMIN}", "lg:s", "lg:v", "em:public", "w:toggle", "set:reset_tpl",
-                "img:block_all", "en:selected_users", "p:en", "pun:delete_demote",
-                f"ar:{ADMIN}:can_edit_messages", f"ax:{ADMIN}:frz", f"ax:{ADMIN}:frz", "em:toggle", "em:toggle"]
-    sections += [f"f:{k}" for k in PROTECTION_FLAGS]
-    feed(dp, bot, *(_cb(OWNER, d) for d in sections))
+    data = ["p:main", "p:rules", "p:img", "p:en", "p:pun", "p:em", "p:words", "p:alerts", "p:adv", "p:admins",
+            "p:owners", "p:channels", f"a:{ADMIN}", "lg:s", "lg:v", "al_public", "w:toggle", "set:reset_tpl", "bk",
+            "img:block_all", "en:selected_users", "p:en", "pun:delete_demote", "al:instant",
+            f"ar:{ADMIN}:can_edit_messages", f"ax:{ADMIN}:frz", f"ax:{ADMIN}:frz", f"ab:{ADMIN}",
+            "em:toggle", "em:toggle", "a:notanumber", "ar:x:y", "lang", "p:rules", "lang"]
+    data += [f"g:{g}" for g in RULE_GROUPS] + [f"f:{k}" for k in PROTECTION_FLAGS]
+    feed(dp, bot, *(cb(OWNER, d) for d in data))
     s = guard.store.settings
-    assert s["image_mode"] == "block_all" and s["punishment_mode"] == "delete_demote"
-    assert s["flags"]["anti_kasra"] is False
+    assert s["image_mode"] == "block_all" and s["punishment_mode"] == "delete_demote" and s["alert_mode"] == "instant"
     assert guard.store.admins[ADMIN].rights["can_edit_messages"] is True
+    assert guard.store.admins[ADMIN].protection_exempt
     assert s["emergency_mode"] is False and not guard.store.admins[ADMIN].restricted
+    feed(dp, bot, cb(OWNER, "ga:media:1"))
+    assert all(s["flags"][f] for f in RULE_GROUPS["media"])
+    feed(dp, bot, cb(OWNER, "ga:media:0"))
+    assert not any(s["flags"][f] for f in RULE_GROUPS["media"])
 
 
 def test_text_inputs(env):
@@ -180,51 +208,51 @@ def test_text_inputs(env):
         ("in:words_add", "bomb, gun\nسلاح"), ("in:words_remove", "gun"), ("in:words_search", "bo"),
         ("in:flood", "4:6,9:12"), ("in:duplicate", "3:30"), ("in:emergency_trigger_count", "5"),
         ("in:mention_threshold", "6"), ("in:alert_chat", "-100999"), ("in:alert_template", "X {violation} <y>"),
-        ("in:english_users", "11, 12"), (f"in:sig:{ADMIN}", "Ali K"), ("in:flood", "garbage"),
+        ("in:english_users", "11, 12"), (f"in:sig:{ADMIN}", "Ali K"), ("in:max_length", "500"),
+        ("in:link_whitelist", "https://youtube.com/, t.me/mychannel"), ("in:quiet_hours", "23-7"),
+        ("in:utc_offset", "+3"), ("in:alert_digest_seconds", "10"), ("in:flood", "garbage"),
+        ("in:quiet_hours", "5-5"), ("in:alert_chat", "12345"),
     ]
     for data, text in steps:
-        feed(dp, bot, _cb(OWNER, data), _msg(OWNER, text))
+        feed(dp, bot, cb(OWNER, data), msg(OWNER, text))
     s = guard.store.settings
     assert guard.store.words == ["bomb", "سلاح"]
     assert s["flood_thresholds"] == [[4, 6], [9, 12]] and s["duplicate_window"] == 30
     assert s["emergency_trigger_count"] == 5 and s["mention_threshold"] == 6 and s["alert_chat_id"] == -100999
     assert s["english_users"] == [11, 12] and guard.store.signatures["ali k"] == ADMIN
-    assert any("Invalid" in t for t in rec.texts())
-    # export after adding words
-    feed(dp, bot, _cb(OWNER, "w:export"))
+    assert s["max_length"] == 500 and s["link_whitelist"] == ["youtube.com", "t.me/mychannel"]
+    assert s["quiet_hours"] == [23, 7] and s["utc_offset"] == 3 and s["alert_digest_seconds"] == 10
+    assert sum("غير صالحة" in x for x in rec.texts()) == 3
+    feed(dp, bot, cb(OWNER, "w:export"))
     assert any(n == "SendDocument" for n, _ in rec.sent)
-    # a command while a prompt is open runs the command and drops the prompt
-    feed(dp, bot, _cb(OWNER, "in:words_add"), _msg(OWNER, "/stats"))
+    feed(dp, bot, cb(OWNER, "in:words_add"), msg(OWNER, "/stats"))  # a command abandons the prompt
     assert guard.store.words == ["bomb", "سلاح"]
-    assert "Statistics" in rec.texts()[-1]
 
 
-def test_manage_admin_by_id_can_toggle_protection_exemption(env):
+def test_backup_roundtrip(env, tmp_path):
     dp, bot, guard, rec = env
-    admin = guard.store.admins[ADMIN]
-    guard.store.save_admin(admin)
-
-    feed(dp, bot, _cb(OWNER, "p:admins"), _cb(OWNER, "in:admin_id"), _msg(OWNER, str(ADMIN)))
-    assert any("Ali &lt;script&gt;" in text for text in rec.texts())
-    assert any(
-        button.get("callback_data") == f"ab:{ADMIN}:prot" and "All protections: enabled" in button.get("text", "")
-        for _, data in rec.sent
-        for row in data.get("reply_markup", {}).get("inline_keyboard", [])
-        for button in row
-    )
-
-    feed(dp, bot, _cb(OWNER, f"ab:{ADMIN}:prot"))
-    assert guard.store.admins[ADMIN].protection_exempt
-
-    feed(dp, bot, _cb(OWNER, f"ab:{ADMIN}:prot"))
-    assert not guard.store.admins[ADMIN].protection_exempt
+    guard.store.add_words(["alpha", "beta"], OWNER)
+    guard.store.settings["flags"]["block_story"] = True
+    feed(dp, bot, msg(OWNER, "/backup"))
+    backup = json.loads(rec.files["last"])
+    assert backup["words"] == ["alpha", "beta"] and backup["co_owners"][0]["user_id"] == CO
+    # Restore into a fresh store
+    guard.store.remove_words(["alpha", "beta"])
+    guard.store.settings["flags"]["block_story"] = False
+    doc = {"file_id": "f", "file_unique_id": "u", "file_size": 100, "file_name": "b.json"}
+    feed(dp, bot, msg(OWNER, "/restore", document=doc))
+    assert guard.store.words == ["alpha", "beta"] and guard.store.settings["flags"]["block_story"] is True
+    # Garbage is refused
+    rec.files["upload"] = b"not json"
+    feed(dp, bot, msg(OWNER, "/restore", document=doc))
+    assert "غير صالحة" in rec.texts()[-1] or "صالحة" in rec.texts()[-1]
 
 
-def test_custom_template_with_html_is_escaped(env):
+def test_non_primary_restore_cannot_add_owners(env):
     dp, bot, guard, rec = env
-    guard.store.settings["alert_template"] = "<b>bad {violation} {nope} {"
-    upd = Update.model_validate({"update_id": 1, "channel_post": {
-        "message_id": 5, "date": int(time.time()), "chat": {"id": CH, "type": "channel"}, "text": "a <b> k.com"}})
-    feed(dp, bot, upd)
-    asyncio.run(guard.drain())
-    assert any(n == "DeleteMessage" for n, _ in rec.sent)
+    data = guard.store.export_backup()
+    data["co_owners"] = [{"user_id": 4242, "name": "evil"}]
+    rec.files["upload"] = json.dumps(data).encode()
+    doc = {"file_id": "f", "file_unique_id": "u", "file_size": 100, "file_name": "b.json"}
+    feed(dp, bot, msg(CO, "/restore", document=doc))
+    assert 4242 not in guard.store.co_owners

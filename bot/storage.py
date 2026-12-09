@@ -38,8 +38,11 @@ CREATE TABLE IF NOT EXISTS violations(id INTEGER PRIMARY KEY, ts REAL, author_id
                                       violation TEXT, content TEXT, action TEXT);
 CREATE TABLE IF NOT EXISTS audit     (id INTEGER PRIMARY KEY, ts REAL, actor_id INTEGER, action TEXT,
                                       target_id INTEGER, ok INTEGER, details TEXT);
+CREATE TABLE IF NOT EXISTS co_owners (user_id INTEGER PRIMARY KEY, name TEXT, added_by INTEGER, added_at REAL);
+CREATE TABLE IF NOT EXISTS prefs     (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS violations_author ON violations(author_id);
 """
+BACKUP_VERSION = 2
 LOG_RETENTION_ROWS = 50_000
 
 
@@ -58,6 +61,8 @@ class Store:
     def __init__(self, path: Path):
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.executescript(SCHEMA)
+        if "chat_id" not in {row[1] for row in self._conn.execute("PRAGMA table_info(violations)")}:
+            self._conn.execute("ALTER TABLE violations ADD COLUMN chat_id INTEGER")
         admin_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(admins)")}
         if "protection_exempt" not in admin_columns:
             self._conn.execute(
@@ -104,6 +109,16 @@ class Store:
         self.matcher = WordMatcher(self.words)
         self.stats: dict[str, int] = dict.fromkeys(STAT_KEYS, 0)
         self.stats.update(dict(self._conn.execute("SELECT key, value FROM stats")))
+
+        self.co_owners: dict[int, str] = dict(self._conn.execute("SELECT user_id, name FROM co_owners"))
+        self.langs: dict[int, str] = dict(self._conn.execute("SELECT user_id, lang FROM prefs"))
+        # Old single global counter -> per-channel counters.
+        self.settings.pop("emergency_counter", None)
+        if str(self.settings.get("alert_template", "")).startswith("🚨 Security Alert"):
+            self.settings["alert_template"] = ""  # old built-in default -> language-aware default
+        if not isinstance(self.settings.get("emergency_counters"), dict):
+            self.settings["emergency_counters"] = {}
+        self.settings["flags"] = {k: v for k, v in self.settings["flags"].items() if k in DEFAULT_SETTINGS["flags"]}
 
         # message_id -> (text, media signature) for edit detection; bounded.
         self.recent_posts: OrderedDict[tuple[int, int], tuple[str, str | None]] = OrderedDict()
@@ -240,11 +255,83 @@ class Store:
             "INSERT INTO stats VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+excluded.value", (key, n)
         )
 
-    def log_violation(self, author_id: int | None, author: str, violation: str, content: str, action: str) -> None:
+    def log_violation(self, author_id: int | None, author: str, violation: str, content: str, action: str,
+                      chat_id: int | None = None) -> None:
         self._w(
-            "INSERT INTO violations (ts, author_id, author, violation, content, action) VALUES (?,?,?,?,?,?)",
-            (time.time(), author_id, author, violation, content[:1000], action),
+            "INSERT INTO violations (ts, author_id, author, violation, content, action, chat_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (time.time(), author_id, author, violation, content[:1000], action, chat_id),
         )
+
+    def per_channel_counts(self) -> list[tuple[int, int]]:
+        return self._ro.execute(
+            "SELECT chat_id, COUNT(*) FROM violations WHERE chat_id IS NOT NULL GROUP BY chat_id ORDER BY 2 DESC"
+        ).fetchall()
+
+    # ------------------------------------------------------- owners & prefs
+    def add_co_owner(self, user_id: int, name: str, by: int) -> None:
+        self.co_owners[user_id] = name
+        self._w("INSERT OR REPLACE INTO co_owners VALUES (?,?,?,?)", (user_id, name, by, time.time()))
+
+    def remove_co_owner(self, user_id: int) -> bool:
+        existed = self.co_owners.pop(user_id, None) is not None
+        self._w("DELETE FROM co_owners WHERE user_id=?", (user_id,))
+        return existed
+
+    def lang(self, user_id: int | None) -> str:
+        return self.langs.get(user_id, "ar") if user_id else "ar"
+
+    def set_lang(self, user_id: int, lang: str) -> None:
+        self.langs[user_id] = lang
+        self._w("INSERT OR REPLACE INTO prefs VALUES (?,?)", (user_id, lang))
+
+    # --------------------------------------------------------------- backup
+    def export_backup(self) -> dict:
+        sigs: dict[int, list[str]] = {}
+        for sig, uid in self.signatures.items():
+            sigs.setdefault(uid, []).append(sig)
+        return {
+            "version": BACKUP_VERSION,
+            "created": time.time(),
+            "settings": self.settings,
+            "channels": sorted(self.channels),
+            "co_owners": [{"user_id": u, "name": n} for u, n in self.co_owners.items()],
+            "admins": [
+                {"user_id": a.user_id, "name": a.name, "rights": a.rights, "restricted": a.restricted,
+                 "protection_exempt": a.protection_exempt, "signatures": sigs.get(a.user_id, [])}
+                for a in self.admins.values()
+            ],
+            "words": self.words,
+        }
+
+    def import_backup(self, data: dict, by: int) -> tuple[int, int, int]:
+        if not isinstance(data, dict) or data.get("version") != BACKUP_VERSION:
+            raise ValueError("not a backup")
+        s = data["settings"]
+        flags = {k: bool(v) for k, v in s.get("flags", {}).items() if k in DEFAULT_SETTINGS["flags"]}
+        for k, v in s.items():
+            if k == "flags" or k not in DEFAULT_SETTINGS:
+                continue
+            if k in ("alert_chat_id", "quiet_hours"):
+                if v is None or isinstance(v, (int, list)):
+                    self.settings[k] = v
+            elif type(v) is type(DEFAULT_SETTINGS[k]):
+                self.settings[k] = v
+        self.settings["flags"].update(flags)
+        self.save_settings()
+        for chat_id in data.get("channels", []):
+            self.add_channel(int(chat_id))
+        for o in data.get("co_owners", []):
+            self.add_co_owner(int(o["user_id"]), str(o.get("name", "")), by)
+        for a in data.get("admins", []):
+            rights = dict(DEFAULT_RIGHTS)
+            rights.update({k: bool(v) for k, v in a.get("rights", {}).items() if k in TELEGRAM_RIGHTS})
+            self.save_admin(Admin(int(a["user_id"]), str(a.get("name", "")), rights, bool(a.get("restricted")),
+                                  by, time.time(), bool(a.get("protection_exempt"))))
+            for sig in a.get("signatures", []):
+                self.set_signature(str(sig), int(a["user_id"]))
+        self.add_words([str(w) for w in data.get("words", [])], by)
+        return len(data.get("admins", [])), len(self.words), len(data.get("co_owners", []))
 
     def audit(self, actor_id: int, action: str, target_id: int | None = None,
               ok: bool | None = None, details: str = "") -> None:

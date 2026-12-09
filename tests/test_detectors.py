@@ -74,14 +74,36 @@ def test_word_matcher():
     "كس\nرة",
     "كس\r\nرة",
     "كسر\nة",
+    "KASRA", "كككسسسرررة", "kسرة", "ك5س5ر5ة", "بالكسرة", "للكسرة", "ksrh", "kesra", "شوفوا الكسرة هنا",
 ])
 def test_kasra_variants_detected(text):
     assert d.contains_kasra(text), text
 
 
-@pytest.mark.parametrize("text", ["مرحبا بالجميع", "ks", "breakfast", "كس", "الكرم جميل"])
+COMMON_WORDS = """
+شكرا شكراً مشكور ذكرنا تذكرة تذكير ذكرى بكرا بكره باكر مبكر كراج كرة كرسي كراسي كريم الكرم كرامة
+انكسر كسر كسرت كسرنا يكسر مكسور كسور كاسر كاسرة كسرى مكسرات كسرتها الكسر تكسير انكسار
+السكر سكر سكران عسكر عسكري معسكر مسكرات اكسسوارات كرنب كركم كرز تكرار مكرر كرر يكرر
+بركة مبارك تبارك شركة مشاركة اشترك اشتراك مشترك تحرك حركة متحرك مركز مراكز ركن ركب مركب
+كتاب كتب مكتبة كلام كلمة اكبر كبير كثير كيف كانت كان يكون مكان سكن مسكن ساكن مسكين
+سكوت ساكت كسل كسلان كسب مكسب كسوة اكسجين كسوف سكة سكين مسك تمسك امسك سرك سرير سريع
+مسرور سرور اسرار سر يسر تيسير كرسي كوكب كاس كأس كيس اكياس كرتون كرفان كرك كرخ كربلاء
+مركزي ركض ركوع سجود ذكر ذاكرة مذكرة مذكور تذكر فكر فكرة مفكر تفكير شكر شاكر يشكر مشكورين
+حسرة كسرة_خبز_ليست_مقصودة مسكرة سكرة سكرتير سكرتيرة كوسة كرسيات كهرباء كرامات تكريم اكرام
+kiss scar sakura casino christmas caesar crisis across class cars career crest kosher kursk
+""".split()
+COMMON_WORDS.remove("كسرة_خبز_ليست_مقصودة")
+
+
+@pytest.mark.parametrize("text", ["مرحبا بالجميع", "ks", "breakfast", "كس", "الكرم جميل", *COMMON_WORDS])
 def test_kasra_clean_text_not_detected(text):
     assert not d.contains_kasra(text), text
+
+
+def test_kasra_not_triggered_by_ordinary_sentences():
+    for sentence in ("شكرا لكم على المتابعة وبكرا نكمل", "ذكرنا بالمنشور السابق موعد التذكرة",
+                     "انكسر الكرسي بالكراج", "السكر والمكسرات بالسوق"):
+        assert not d.contains_kasra(sentence), sentence
 
 
 def test_flood_and_duplicate():

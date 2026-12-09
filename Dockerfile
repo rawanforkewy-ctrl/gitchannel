@@ -4,6 +4,5 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY bot ./bot
-COPY seed ./seed
 EXPOSE 8080
 CMD ["python", "-m", "bot"]

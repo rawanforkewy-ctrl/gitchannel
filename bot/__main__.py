@@ -18,15 +18,19 @@ from .guard import Guard
 from .handlers import channel, commands, panel
 from .storage import Store
 from .access import install_private_access
-from .custom_emojis import CustomEmojiMiddleware, load_custom_emoji_map
+from .icons import ic
+from .net import SafeRequests
 
 log = logging.getLogger("bot")
 
-COMMANDS = [
-    ("panel", "Control panel"), ("stats", "Statistics"), ("logs", "Recent violations & audit log"),
-    ("check", "Check the bot's rights"), ("admins", "Admins"), ("emergency", "Toggle emergency mode"),
-    ("help", "Help"),
-]
+COMMANDS = {
+    "ar": [("panel", "لوحة التحكم"), ("stats", "الإحصائيات"), ("logs", "السجلات"), ("check", "فحص صلاحيات البوت"),
+           ("test", "فحص نص"), ("emergency", "وضع الطوارئ"), ("backup", "نسخة احتياطية"), ("lang", "English"),
+           ("help", "المساعدة")],
+    "en": [("panel", "Control panel"), ("stats", "Statistics"), ("logs", "Logs"), ("check", "Check bot rights"),
+           ("test", "Test a text"), ("emergency", "Emergency mode"), ("backup", "Backup"), ("lang", "العربية"),
+           ("help", "Help")],
+}
 
 
 async def _maintenance(guard: Guard) -> None:
@@ -34,6 +38,10 @@ async def _maintenance(guard: Guard) -> None:
         await asyncio.sleep(600)
         guard.rates.gc()
         guard.store.prune()
+        try:
+            await guard.watch_rights()
+        except Exception:  # noqa: BLE001 - monitoring must never kill the loop
+            log.exception("Rights watchdog failed")
 
 
 async def main() -> None:
@@ -52,8 +60,8 @@ async def main() -> None:
     await store.start()
 
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
-    custom_emojis = await load_custom_emoji_map(bot, cfg.custom_emoji_set)
-    bot.session.middleware(CustomEmojiMiddleware(custom_emojis))
+    bot.session.middleware(SafeRequests())
+    await ic.load(bot, store.settings.get("emoji_set") or cfg.custom_emoji_set)
     guard = Guard(bot, store, cfg)
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
@@ -61,8 +69,9 @@ async def main() -> None:
     dp.include_routers(channel.router, panel.router, commands.router)
     updates = dp.resolve_used_update_types()
 
-    await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS],
-                              scope=BotCommandScopeAllPrivateChats())
+    for lang_code, cmds in (("ar", COMMANDS["ar"]), (None, COMMANDS["en"])):
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in cmds],
+                                  scope=BotCommandScopeAllPrivateChats(), language_code=lang_code)
     maint = asyncio.create_task(_maintenance(guard))
     log.info("Protecting channels %s | owners %s | %d admins | %d words",
              list(guard.channel_ids), sorted(cfg.owner_ids), len(store.admins), len(store.words))
