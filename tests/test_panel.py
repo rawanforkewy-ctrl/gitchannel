@@ -6,7 +6,7 @@ import time
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Update, User
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 
 from bot.config import Config
 from bot.constants import PROTECTION_FLAGS
@@ -14,7 +14,7 @@ from bot.guard import Guard
 from bot.handlers import channel, commands, panel
 from bot.storage import Admin, Store
 from bot.access import install_private_access
-from bot.custom_emojis import replace_with_custom_emojis
+from bot.custom_emojis import replace_button_custom_emojis, replace_with_custom_emojis
 
 OWNER, ADMIN, STRANGER, CH = 1, 55, 77, -100123
 
@@ -121,6 +121,16 @@ def test_custom_emojis_use_telegram_entities():
     assert '<tg-emoji emoji-id="456">✅</tg-emoji>' in text
 
 
+def test_custom_emojis_use_inline_button_icons():
+    button = InlineKeyboardButton(text="🛡️ All protections", callback_data="toggle")
+    markup = InlineKeyboardMarkup(inline_keyboard=[[button]])
+
+    replace_button_custom_emojis(markup, {"🛡": "123"})
+
+    assert button.text == "All protections"
+    assert button.icon_custom_emoji_id == "123"
+
+
 def test_every_command_renders(env):
     dp, bot, guard, rec = env
     for cmd in ["/start", "/help", "/panel", "/stats", "/logs", "/check", "/admins", "/rights 55",
@@ -143,8 +153,10 @@ def test_stranger_blocked(env):
 
 def test_admin_cannot_manage_admins(env):
     dp, bot, guard, rec = env
-    feed(dp, bot, _cb(ADMIN, f"ax:{ADMIN}:dem"), _msg(ADMIN, "/promote 5"))
+    feed(dp, bot, _cb(ADMIN, f"ax:{ADMIN}:dem"), _cb(ADMIN, "in:admin_id"),
+         _msg(ADMIN, str(ADMIN)), _msg(ADMIN, "/promote 5"))
     assert ADMIN in guard.store.admins and 5 not in guard.store.admins
+    assert not any(n == "SendMessage" and d.get("reply_markup", {}).get("inline_keyboard") for n, d in rec.sent)
 
 
 def test_all_buttons(env):
@@ -157,6 +169,7 @@ def test_all_buttons(env):
     feed(dp, bot, *(_cb(OWNER, d) for d in sections))
     s = guard.store.settings
     assert s["image_mode"] == "block_all" and s["punishment_mode"] == "delete_demote"
+    assert s["flags"]["anti_kasra"] is False
     assert guard.store.admins[ADMIN].rights["can_edit_messages"] is True
     assert s["emergency_mode"] is False and not guard.store.admins[ADMIN].restricted
 
@@ -184,6 +197,27 @@ def test_text_inputs(env):
     feed(dp, bot, _cb(OWNER, "in:words_add"), _msg(OWNER, "/stats"))
     assert guard.store.words == ["bomb", "سلاح"]
     assert "Statistics" in rec.texts()[-1]
+
+
+def test_manage_admin_by_id_can_toggle_protection_exemption(env):
+    dp, bot, guard, rec = env
+    admin = guard.store.admins[ADMIN]
+    guard.store.save_admin(admin)
+
+    feed(dp, bot, _cb(OWNER, "p:admins"), _cb(OWNER, "in:admin_id"), _msg(OWNER, str(ADMIN)))
+    assert any("Ali &lt;script&gt;" in text for text in rec.texts())
+    assert any(
+        button.get("callback_data") == f"ab:{ADMIN}:prot" and "All protections: enabled" in button.get("text", "")
+        for _, data in rec.sent
+        for row in data.get("reply_markup", {}).get("inline_keyboard", [])
+        for button in row
+    )
+
+    feed(dp, bot, _cb(OWNER, f"ab:{ADMIN}:prot"))
+    assert guard.store.admins[ADMIN].protection_exempt
+
+    feed(dp, bot, _cb(OWNER, f"ab:{ADMIN}:prot"))
+    assert not guard.store.admins[ADMIN].protection_exempt
 
 
 def test_custom_template_with_html_is_escaped(env):

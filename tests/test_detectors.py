@@ -57,6 +57,33 @@ def test_word_matcher():
     assert len(m) == 5
 
 
+@pytest.mark.parametrize("text", [
+    "كسرة",
+    "كسـ،ـرة",
+    "ك س ر ة",
+    "الكسرة",
+    "الكسرات",
+    "kasra",
+    "kasrah",
+    "ksra",
+    "k-s-r-a",
+    "كيرنا",
+    "كيره",
+    "والكسرة",
+    "ك.س.ر.ة",
+    "كس\nرة",
+    "كس\r\nرة",
+    "كسر\nة",
+])
+def test_kasra_variants_detected(text):
+    assert d.contains_kasra(text), text
+
+
+@pytest.mark.parametrize("text", ["مرحبا بالجميع", "ks", "breakfast", "كس", "الكرم جميل"])
+def test_kasra_clean_text_not_detected(text):
+    assert not d.contains_kasra(text), text
+
+
 def test_flood_and_duplicate():
     r = d.RateTracker()
     assert r.flood("a", 1, [[3, 10]]) is None

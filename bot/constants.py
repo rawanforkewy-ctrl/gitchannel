@@ -11,6 +11,7 @@ PROTECTION_FLAGS: dict[str, str] = {
     "anti_duplicate": "Duplicate content detection",
     "anti_mass_mention": "Mass mentions",
     "anti_spam_hashtags": "Spammy hashtags",
+    "anti_kasra": "مانع الكسرات",
     "block_forwards": "Block forwarded posts",
     "block_channel_posts": "Block unsigned posts (sent as channel)",
     "block_gif": "Block GIFs",
@@ -30,6 +31,7 @@ PROTECTION_FLAGS: dict[str, str] = {
 DEFAULT_FLAGS: dict[str, bool] = {k: False for k in PROTECTION_FLAGS}
 DEFAULT_FLAGS.update(
     block_links=True,
+    anti_kasra=True,
     block_edited_text=True,
     block_edited_media=True,
     block_gif=True,

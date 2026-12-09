@@ -29,7 +29,8 @@ PRAGMA temp_store=MEMORY;
 CREATE TABLE IF NOT EXISTS meta      (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channels  (chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS admins    (user_id INTEGER PRIMARY KEY, name TEXT, rights TEXT NOT NULL,
-                                      restricted INTEGER NOT NULL DEFAULT 0, added_by INTEGER, added_at REAL);
+                                      restricted INTEGER NOT NULL DEFAULT 0, added_by INTEGER, added_at REAL,
+                                      protection_exempt INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS signatures(signature TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS words     (word TEXT PRIMARY KEY, added_by INTEGER, added_at REAL);
 CREATE TABLE IF NOT EXISTS stats     (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
@@ -50,12 +51,18 @@ class Admin:
     restricted: bool = False
     added_by: int | None = None
     added_at: float = 0.0
+    protection_exempt: bool = False
 
 
 class Store:
     def __init__(self, path: Path):
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.executescript(SCHEMA)
+        admin_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(admins)")}
+        if "protection_exempt" not in admin_columns:
+            self._conn.execute(
+                "ALTER TABLE admins ADD COLUMN protection_exempt INTEGER NOT NULL DEFAULT 0"
+            )
         # Separate connection for the rare panel reads, so they never share a
         # handle with the writer thread.
         self._ro = sqlite3.connect(path, check_same_thread=False)
@@ -81,10 +88,14 @@ class Store:
             self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('channel_registry_initialized', '1')")
 
         self.admins: dict[int, Admin] = {}
-        for uid, name, rights, restricted, added_by, added_at in self._conn.execute("SELECT * FROM admins"):
+        for uid, name, rights, restricted, added_by, added_at, protection_exempt in self._conn.execute(
+            "SELECT user_id, name, rights, restricted, added_by, added_at, protection_exempt FROM admins"
+        ):
             merged = dict(DEFAULT_RIGHTS)
             merged.update({k: v for k, v in json.loads(rights).items() if k in TELEGRAM_RIGHTS})
-            self.admins[uid] = Admin(uid, name or "", merged, bool(restricted), added_by, added_at or 0)
+            self.admins[uid] = Admin(
+                uid, name or "", merged, bool(restricted), added_by, added_at or 0, bool(protection_exempt)
+            )
 
         self.signatures: dict[str, int] = {
             normalize(sig).strip(): uid for sig, uid in self._conn.execute("SELECT signature, user_id FROM signatures")
@@ -179,8 +190,9 @@ class Store:
     def save_admin(self, a: Admin) -> None:
         self.admins[a.user_id] = a
         self._w(
-            "INSERT OR REPLACE INTO admins VALUES (?,?,?,?,?,?)",
-            (a.user_id, a.name, json.dumps(a.rights), int(a.restricted), a.added_by, a.added_at),
+            "INSERT OR REPLACE INTO admins VALUES (?,?,?,?,?,?,?)",
+            (a.user_id, a.name, json.dumps(a.rights), int(a.restricted), a.added_by, a.added_at,
+             int(a.protection_exempt)),
         )
 
     def remove_admin(self, user_id: int) -> None:

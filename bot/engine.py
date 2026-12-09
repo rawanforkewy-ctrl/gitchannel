@@ -71,8 +71,18 @@ def _is_empty(m: Message) -> bool:
     )
 
 
+def _protection_exempt(actor: Actor, store: Store) -> bool:
+    if actor.kind != "admin" or actor.user_id is None:
+        return False
+    admin = store.admins.get(actor.user_id)
+    return bool(admin and admin.protection_exempt)
+
+
 def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None) -> Verdict | None:
     """rates=None skips flood/duplicate tracking (used when re-checking edits)."""
+    if _protection_exempt(actor, store):
+        return None
+
     s = store.settings
     f = s["flags"]
     admin = actor.is_active_admin
@@ -123,6 +133,9 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
         if f.get("block_phone_numbers") and d.contains_phone(text):
             return Verdict("Phone number", "links")
 
+        if f.get("anti_kasra") and d.contains_kasra(raw):
+            return Verdict("Kasra evasion", "words")
+
         if s["forbidden_words_enabled"] and len(store.matcher):
             hit = store.matcher.find(d.normalize_words(raw))
             if hit:
@@ -159,6 +172,9 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
 
 
 def evaluate_edit(m: Message, actor: Actor, store: Store) -> Verdict | None:
+    if _protection_exempt(actor, store):
+        return None
+
     f = store.settings["flags"]
     new_media = media_signature(m)
     old = store.recent_posts.get((m.chat.id, m.message_id))

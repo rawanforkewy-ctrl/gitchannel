@@ -118,6 +118,7 @@ def _pairs(pairs: list) -> str:
 def admins_kb(guard: Guard) -> InlineKeyboardMarkup:
     rows = [[(f"{'🧊' if a.restricted else '👮'} {a.name or a.user_id}", f"a:{a.user_id}")]
             for a in guard.store.admins.values()]
+    rows.append([("🔎 Manage admin by ID", "in:admin_id")])
     rows.append([("➕ Promote new admin", "in:promote")])
     return _kb(rows)
 
@@ -125,6 +126,10 @@ def admins_kb(guard: Guard) -> InlineKeyboardMarkup:
 def admin_detail_kb(a: Admin) -> InlineKeyboardMarkup:
     rows = [[(f"{ON if a.rights.get(k) else OFF} {label}", f"ar:{a.user_id}:{k}")]
             for k, label in TELEGRAM_RIGHTS.items()]
+    rows.append([(
+        f"{'🚫' if a.protection_exempt else '🛡️'} All protections: {'bypassed' if a.protection_exempt else 'enabled'}",
+        f"ab:{a.user_id}:prot",
+    )])
     rows.append([("🧊 Freeze" if not a.restricted else "♻️ Restore", f"ax:{a.user_id}:frz"),
                  ("🗑 Demote", f"ax:{a.user_id}:dem")])
     rows.append([("✍️ Set signature", f"in:sig:{a.user_id}")])
@@ -222,7 +227,7 @@ async def set_right(guard: Guard, a: Admin, right: str, value: bool, actor_id: i
 
 
 # ------------------------------------------------------------------ callbacks
-OWNER_PREFIXES = ("a:", "ar:", "ax:", "em:toggle", "in:promote", "in:sig:")
+OWNER_PREFIXES = ("a:", "ar:", "ax:", "ab:", "em:toggle", "in:promote", "in:sig:", "in:admin_id")
 
 
 async def _show(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
@@ -303,6 +308,14 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
             if not ok:
                 await cq.answer(f"Telegram refused: {resp}"[:200], show_alert=True)
             await _show(cq, admin_detail_text(guard, a), admin_detail_kb(a))
+    elif kind == "ab":
+        a_id, _, setting = arg.partition(":")
+        a = st.admins.get(int(a_id))
+        if a and setting == "prot":
+            a.protection_exempt = not a.protection_exempt
+            st.save_admin(a)
+            st.audit(uid, "admin_protection_exemption", a.user_id, None, str(a.protection_exempt))
+            await _show(cq, admin_detail_text(guard, a), admin_detail_kb(a))
     elif kind == "ax":
         a_id, _, act = arg.partition(":")
         a = st.admins.get(int(a_id))
@@ -340,6 +353,7 @@ PROMPTS = {
     "alert_template": ("Send the new alert template. Placeholders:\n<code>{violation} {name} {user_id} {link} "
                        "{time} {punishment} {original}</code>"),
     "promote": "Send the user ID to promote (they must be subscribed to the channel).",
+    "admin_id": "Send the registered admin's user ID to manage permissions or exempt them from all protections.",
     "sig": "Send the exact signature text shown under this admin's posts.",
 }
 
@@ -390,6 +404,12 @@ async def on_input(m: Message, state: FSMContext, guard: Guard, bot: Bot) -> Non
         ids = [] if text.lower() == "clear" else [int(x) for x in _split(text) if x.lstrip("-").isdigit()]
         st.set("english_users", ids)
         reply = f"✅ Allowed users: {ids or 'none'}"
+    elif field == "admin_id" and guard.is_owner(uid) and text.isdigit():
+        a = st.admins.get(int(text))
+        if a:
+            await m.answer(admin_detail_text(guard, a), reply_markup=admin_detail_kb(a))
+            return
+        reply = "❌ No registered admin found with that ID."
     elif field == "emergency_trigger_count" and num() is not None:
         st.set("emergency_trigger_count", num())
         st.set("emergency_counter", 0)

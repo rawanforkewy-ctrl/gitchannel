@@ -15,6 +15,13 @@ _INVISIBLE = dict.fromkeys(
 )
 _ARABIC_DIACRITICS = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭـ]")
 _ARABIC_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+_KASRA_LETTERS = str.maketrans({
+    "ك": "k", "س": "s", "ر": "r", "ه": "h", "ا": "a", "أ": "a", "إ": "a", "آ": "a",
+    "ٱ": "a", "ي": "y", "ى": "y", "ئ": "y", "ن": "n", "و": "w", "ؤ": "w", "ل": "l",
+})
+_KASRA_SEPARATORS = re.compile(r"[\W_]+")
+_KASRA_LINE_BREAKS = re.compile(r"[\r\n]+")
+_KASRA_TARGETS = ("ksrh", "ksra", "kasra", "kasrah", "ksrah", "kyrna")
 
 
 def normalize(text: str) -> str:
@@ -26,6 +33,62 @@ def normalize(text: str) -> str:
 def normalize_words(text: str) -> str:
     """normalize() plus Arabic folding (no diacritics/tatweel, unified alef/yaa/taa)."""
     return _ARABIC_DIACRITICS.sub("", normalize(text)).translate(_ARABIC_MAP)
+
+
+def contains_kasra(text: str) -> bool:
+    """Detect close Arabic/Latin spellings, including inserted separators."""
+    normalized = _KASRA_LINE_BREAKS.sub("", normalize_words(text))
+    if not any(char in normalized for char in ("ك", "k")) or not any(char in normalized for char in ("ر", "r")):
+        return False
+    tokens = [t for t in _KASRA_SEPARATORS.split(normalized.translate(_KASRA_LETTERS)) if t]
+
+    def close_match(value: str) -> bool:
+        for target in _KASRA_TARGETS:
+            min_len, max_len = len(target) - 1, len(target) + 1
+            for start in range(len(value)):
+                for size in range(min_len, max_len + 1):
+                    end = start + size
+                    if end <= len(value) and _within_one_edit(value[start:end], target):
+                        return True
+        return False
+
+    if any(close_match(token) for token in tokens):
+        return True
+
+    # Also join nearby short chunks such as "ك س ر ة" without merging words.
+    for start, token in enumerate(tokens):
+        if len(token) > 2:
+            continue
+        joined = ""
+        for part in tokens[start:start + 5]:
+            if len(part) > 2:
+                break
+            joined += part
+            if close_match(joined):
+                return True
+    return False
+
+
+def _within_one_edit(left: str, right: str) -> bool:
+    if abs(len(left) - len(right)) > 1:
+        return False
+    i = j = edits = 0
+    while i < len(left) and j < len(right):
+        if left[i] == right[j]:
+            i += 1
+            j += 1
+            continue
+        edits += 1
+        if edits > 1:
+            return False
+        if len(left) == len(right):
+            i += 1
+            j += 1
+        elif len(left) > len(right):
+            i += 1
+        else:
+            j += 1
+    return edits + (len(left) - i) + (len(right) - j) <= 1
 
 
 # ---------------------------------------------------------------------- links

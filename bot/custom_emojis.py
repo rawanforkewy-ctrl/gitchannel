@@ -33,6 +33,37 @@ def replace_with_custom_emojis(text: str, mapping: dict[str, str]) -> str:
     return text
 
 
+def replace_button_custom_emojis(markup, mapping: dict[str, str]) -> None:
+    buttons = getattr(markup, "inline_keyboard", None)
+    if not buttons:
+        return
+    emojis = sorted(mapping.items(), key=lambda item: len(item[0]), reverse=True)
+    for row in buttons:
+        for button in row:
+            for emoji, custom_id in emojis:
+                length = _emoji_prefix_length(button.text, emoji)
+                if length is not None:
+                    button.text = button.text[length:].lstrip()
+                    button.icon_custom_emoji_id = custom_id
+                    break
+
+
+def _emoji_prefix_length(text: str, emoji: str) -> int | None:
+    i = j = 0
+    variation_selectors = {"\ufe0e", "\ufe0f"}
+    while j < len(emoji):
+        if emoji[j] in variation_selectors:
+            j += 1
+        elif i < len(text) and text[i] == emoji[j]:
+            i += 1
+            j += 1
+        else:
+            return None
+    while i < len(text) and text[i] in variation_selectors:
+        i += 1
+    return i
+
+
 class CustomEmojiMiddleware(BaseRequestMiddleware):
     def __init__(self, mapping: dict[str, str]):
         self.mapping = mapping
@@ -43,4 +74,5 @@ class CustomEmojiMiddleware(BaseRequestMiddleware):
                 value = getattr(method, field, None)
                 if isinstance(value, str):
                     setattr(method, field, replace_with_custom_emojis(value, self.mapping))
+            replace_button_custom_emojis(getattr(method, "reply_markup", None), self.mapping)
         return await make_request(bot, method)

@@ -67,6 +67,37 @@ def test_clean_post_untouched(env):
     assert "delete_message" not in bot.names()
 
 
+def test_kasra_evasion_blocked_and_toggleable(env):
+    guard, bot = env
+    assert guard.store.settings["flags"]["anti_kasra"] is True
+    run(_post(guard, msg(text="كسـ،ـرة")))
+    assert "delete_message" in bot.names()
+    assert guard.store.stats["words"] == 1
+
+    guard.store.settings["flags"]["anti_kasra"] = False
+    bot.calls.clear()
+    run(_post(guard, msg(mid=2, text="kasrah")))
+    assert "delete_message" not in bot.names()
+
+
+def test_admin_protection_exemption_bypasses_all_rules_and_persists(env):
+    guard, bot = env
+    admin = Admin(55, "Ali", protection_exempt=True)
+    guard.store.save_admin(admin)
+    guard.store.set_signature("Ali", 55)
+
+    run(_post(guard, msg(text="k.com", sig="Ali")))
+    assert "delete_message" not in bot.names()
+
+    from bot.engine import Actor, evaluate_edit
+
+    edited = msg(mid=7, text="modified", sig="Ali", edit_date=int(time.time()))
+    assert evaluate_edit(edited, Actor("admin", 55), guard.store) is None
+
+    reopened = Store(guard.cfg.db_path)
+    assert reopened.admins[55].protection_exempt
+
+
 def test_added_channel_is_protected(env):
     guard, bot = env
     update = SimpleNamespace(
