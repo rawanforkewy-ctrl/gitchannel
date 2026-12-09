@@ -1,0 +1,183 @@
+"""End-to-end flow against a fake Telegram bot (no network)."""
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+from aiogram.types import Message
+
+from bot.config import Config
+from bot.engine import evaluate
+from bot.guard import Guard
+from bot.handlers.channel import on_edit, on_post
+from bot.storage import Admin, Store
+
+CH = -100123
+OWNER = 1
+
+
+class FakeBot:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        async def call(*a, **k):
+            self.calls.append((name, a, k))
+            if name == "get_chat_administrators":
+                return []
+        return call
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+
+def msg(mid=1, text=None, sig=None, **extra):
+    data = {"message_id": mid, "date": int(time.time()), "chat": {"id": CH, "type": "channel", "title": "T"}}
+    if text is not None:
+        data["text"] = text
+    if sig:
+        data["author_signature"] = sig
+    data.update(extra)
+    return Message.model_validate(data)
+
+
+@pytest.fixture
+def env(tmp_path: Path):
+    cfg = Config("t", frozenset({OWNER}), CH, tmp_path / "b.db", tmp_path / "none", "INFO", "", "/tg/x", "s", 0)
+    store = Store(cfg.db_path)
+    bot = FakeBot()
+    return Guard(bot, store, cfg), bot
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+async def _post(guard, m, edit=False):
+    await (on_edit if edit else on_post)(m, guard)
+    await guard.drain()
+
+
+def test_clean_post_untouched(env):
+    guard, bot = env
+    run(_post(guard, msg(text="مرحبا بالجميع")))
+    assert "delete_message" not in bot.names()
+
+
+def test_link_deleted_and_owner_alerted(env):
+    guard, bot = env
+    run(_post(guard, msg(text="شوفوا k.xx")))
+    assert bot.names()[0] == "delete_message"
+    assert any(c[0] == "send_message" and c[1][0] == OWNER for c in bot.calls)
+    assert guard.store.stats["links"] == 1
+
+
+def test_hidden_text_link(env):
+    guard, bot = env
+    m = msg(text="اضغط هنا", entities=[{"type": "text_link", "offset": 0, "length": 3, "url": "https://x.y"}])
+    run(_post(guard, m))
+    assert "delete_message" in bot.names()
+
+
+def test_owner_signature_is_exempt(env):
+    guard, bot = env
+    guard.store.set_signature("Boss", OWNER)
+    run(_post(guard, msg(text="k.com", sig="Boss")))
+    assert "delete_message" not in bot.names()
+
+
+def test_unknown_signature_triggers_emergency(env):
+    guard, bot = env
+    guard.store.save_admin(Admin(55, "Ali"))
+    run(_post(guard, msg(text="k.com", sig="Stranger")))
+    assert guard.store.settings["emergency_mode"] is True
+    assert guard.store.admins[55].restricted
+    promote = [c for c in bot.calls if c[0] == "promote_chat_member"]
+    assert promote and promote[0][2]["can_post_messages"] is False
+
+
+def test_identified_admin_restricted_then_restored(env):
+    guard, bot = env
+    guard.store.save_admin(Admin(55, "Ali", {"can_post_messages": True, "can_pin_messages": True}))
+    guard.store.set_signature("Ali", 55)
+    guard.store.settings["emergency_trigger_count"] = 0
+    run(_post(guard, msg(text="k.com", sig="Ali")))
+    assert guard.store.admins[55].restricted
+    assert guard.store.settings["emergency_mode"] is False
+    run(guard.set_emergency(True, OWNER, "t"))
+    run(guard.set_emergency(False, OWNER, "t"))
+    last = [c for c in bot.calls if c[0] == "promote_chat_member"][-1][2]
+    assert last["can_pin_messages"] is True and last["can_edit_messages"] is False
+
+
+def test_edit_blocked(env):
+    guard, bot = env
+    run(_post(guard, msg(mid=7, text="سلام")))
+    run(_post(guard, msg(mid=7, text="سلام عليكم", edit_date=int(time.time())), edit=True))
+    assert "delete_message" in bot.names()
+
+
+def test_flood_deletes_burst(env):
+    guard, bot = env
+    guard.store.settings["flood_thresholds"] = [[3, 10]]
+    for i in range(1, 4):
+        run(_post(guard, msg(mid=i, text=f"رسالة {i}")))
+    assert any(c[0] == "delete_messages" and sorted(c[1][1]) == [1, 2, 3] for c in bot.calls)
+
+
+def test_seed_import(tmp_path):
+    store = Store(tmp_path / "s.db")
+    assert store.is_empty()
+    store.import_seed({"settings": {"english_mode": "delete_all", "flags": {"block_gif": False}},
+                       "admins": [{"user_id": 9, "rights": {"can_post_messages": True}, "restricted": True,
+                                   "signature": "Zed"}],
+                       "words": ["Bomb", "bomb"], "stats": {"deleted": 5}, "channel_id": CH})
+    store2 = Store(tmp_path / "s.db")
+    assert store2.settings["english_mode"] == "delete_all"
+    assert store2.settings["flags"]["block_gif"] is False and store2.settings["flags"]["block_links"] is True
+    assert store2.admins[9].restricted and store2.signatures["zed"] == 9
+    assert store2.words == ["bomb"] and store2.stats["deleted"] == 5 and store2.bound_channel == CH
+
+
+def test_real_seed_loads(tmp_path):
+    seed = Path(__file__).parent.parent / "seed" / "seed.json"
+    if not seed.exists():
+        pytest.skip("no seed")
+    store = Store(tmp_path / "r.db")
+    store.import_seed(json.loads(seed.read_text("utf-8")))
+    assert len(store.words) > 200 and len(store.admins) == 4
+
+
+def test_railway_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setenv("OWNER_ID", "1")
+    monkeypatch.setenv("ALLOWED_CHAT_ID", "-100123")
+    monkeypatch.setenv("PORT", "8080")
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "bot.up.railway.app")
+    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", str(tmp_path))
+
+    cfg = Config.load()
+
+    assert cfg.use_webhook
+    assert cfg.webhook_base == "https://bot.up.railway.app"
+    assert cfg.db_path == tmp_path / "bot.db"
+
+
+def test_speed(env):
+    """A clean post must be evaluated in well under a millisecond."""
+    guard, _ = env
+    guard.store.add_words([f"word{i}" for i in range(2000)], 0)
+    guard.store.settings["forbidden_words_enabled"] = True
+    guard.store.settings["english_mode"] = "delete_all"
+    from bot.engine import Actor
+
+    m = msg(text="هذا منشور عادي طويل نوعا ما " * 40)
+    actor = Actor("anonymous")
+    n = 2000
+    t0 = time.perf_counter()
+    for _ in range(n):
+        evaluate(m, actor, guard.store, None)
+    per = (time.perf_counter() - t0) / n * 1e6
+    print(f"\n{per:.1f} µs per post")
+    assert per < 1000
