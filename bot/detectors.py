@@ -21,6 +21,25 @@ def _build_strip_table() -> dict[int, None]:
 
 
 _INVISIBLE = _build_strip_table()
+
+
+def _char_class(codepoints) -> re.Pattern:
+    """A regex character class from code points, compressed into ranges:
+    scanning with it runs in C and is far cheaper than a per-character
+    str.translate() dictionary lookup when there is nothing to change."""
+    cps = sorted(set(codepoints))
+    parts, i = [], 0
+    while i < len(cps):
+        j = i
+        while j + 1 < len(cps) and cps[j + 1] == cps[j] + 1:
+            j += 1
+        lo, hi = re.escape(chr(cps[i])), re.escape(chr(cps[j]))
+        parts.append(lo if i == j else f"{lo}-{hi}")
+        i = j + 1
+    return re.compile("[" + "".join(parts) + "]+")
+
+
+_INVISIBLE_RE = _char_class(_INVISIBLE)
 # Combining marks (accents, underlines, zalgo, Arabic harakat) stripped for detection.
 _MARKS = re.compile("[" + "".join(
     re.escape(chr(cp)) for cp in range(0x300, 0x10000) if unicodedata.combining(chr(cp))) + "]")
@@ -30,9 +49,19 @@ _CONFUSABLES = str.maketrans({
     "ї": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ԛ": "q", "ԝ": "w", "ӏ": "l", "ɑ": "a", "ɡ": "g",
     "ı": "i", "ȷ": "j", "α": "a", "ο": "o", "ι": "i", "κ": "k", "ν": "v", "ρ": "p", "υ": "u", "χ": "x",
     "ϲ": "c", "ϳ": "j", "օ": "o", "ս": "u", "ⅼ": "l", "ᴄ": "c", "ᴋ": "k", "ᴏ": "o", "ꮪ": "s",
+    # found by fuzzing (tools/fuzz.py): Cyrillic/Greek/small-capital letters read as Latin
+    "г": "r", "м": "m", "т": "t", "н": "h", "в": "b", "п": "n", "ш": "w", "ԍ": "g", "ε": "e", "ɛ": "e",
+    "τ": "t", "η": "n", "β": "b", "ω": "w", "γ": "y", "ɩ": "i", "ʀ": "r", "ɪ": "i", "ɴ": "n", "ʜ": "h",
+    "ᴛ": "t", "ᴍ": "m", "ᴇ": "e", "ᴀ": "a", "ʙ": "b", "ᴅ": "d", "ɢ": "g", "ʟ": "l", "ᴘ": "p", "ꜱ": "s",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ᴢ": "z", "ʏ": "y", "ɾ": "r", "ʋ": "v", "ɗ": "d", "ƅ": "b",
 })
+_CONFUSABLE_RE = _char_class(_CONFUSABLES)
 _ARABIC_DIACRITICS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
-_ARABIC_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+_ARABIC_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ٲ": "ا", "ٳ": "ا", "ى": "ي", "ة": "ه",
+                               "ؤ": "و", "ئ": "ي",
+                               # Persian/Urdu/Kurdish shapes of the same letters (fuzzing found them as disguises)
+                               "ە": "ه", "ۀ": "ه", "ہ": "ه", "ۃ": "ه", "ھ": "ه", "ک": "ك", "ڪ": "ك", "ی": "ي",
+                               "ې": "ي", "ۍ": "ي", "ێ": "ي", "ٯ": "ق"})
 
 
 # Letter classes for the kasra detector. Every Arabic/Latin spelling of the
@@ -64,9 +93,13 @@ def normalize(text: str) -> str:
     """Detection form of a text: NFKC (ｆｕｌｌｗｉｄｔｈ / 𝐛𝐨𝐥𝐝 → plain), invisible
     format characters removed, combining marks removed, lowercased, and
     Latin look-alikes from other scripts mapped to Latin."""
-    t = unicodedata.normalize("NFKC", text).translate(_INVISIBLE)
-    t = _MARKS.sub("", t)
-    return t.casefold().translate(_CONFUSABLES)
+    # NFKD (not NFKC) splits "á"/"أ" into letter + mark, so the mark can be dropped.
+    # NFKD would turn the lunate sigmas "ϲ"/"Ϲ" (read as "c") into "σ": map them first.
+    if "ϲ" in text or "Ϲ" in text:
+        text = text.replace("ϲ", "c").replace("Ϲ", "c")
+    t = _INVISIBLE_RE.sub("", unicodedata.normalize("NFKD", text))
+    t = _MARKS.sub("", t).casefold()
+    return t.translate(_CONFUSABLES) if _CONFUSABLE_RE.search(t) else t
 
 
 def fold_arabic(normalized: str) -> str:
@@ -139,10 +172,18 @@ _PROFANITY = re.compile(
     r"عرص\w*|ابن\s+(?:القحبه|الكلب|الزانيه)|طيز\w*|زب(?:ي|ك|كم)?)(?!\w)"
 )
 _RAID_MARKERS = (
-    re.compile(r"(?<![a-z])team\s+[a-z0-9_]{2,}|(?<!\w)تيم\s+\w+"),
-    re.compile(r"(?<![a-z])hack(?:ed|er|ers|ing)?(?![a-z])|(?<!\w)(?:تهكير|اختراق|مخترق|هكر|هكرز|تم\s+السيطره)(?!\w)"),
+    # a crew name: "team hell", "تيم ...", "فريق ...", "جيش ..."
+    re.compile(r"(?<![a-z])team\s+[a-z0-9_]{2,}|(?<!\w)(?:تيم|فريق|فرقه|جيش|عصابه)\s+\w+"),
+    # hacking words (Arabic with or without the "al-" prefix)
+    re.compile(r"(?<![a-z])hack(?:ed|er|ers|ing)?(?![a-z])|"
+               r"(?<!\w)(?:ال)?(?:تهكير|اختراق|مخترق|هكر|هكرز|هاكر|هاكرز)(?!\w)|(?<!\w)تم\s+السيطره"),
     re.compile(r"(?<![a-z])(?:t\.me|telegram\.me)/|(?<!\w)@[a-z0-9_]{4,}"),
     re.compile(r"don.?t\s+play\s+with\s+us|(?<![a-z])owned(?![a-z])|(?<![a-z])by\s+@?[a-z0-9_]{3,}"),
+    # a takeover claim about THIS channel/group ("تم اختراق القناة", "channel was hacked").
+    # A news post about a hack elsewhere has the hacking word but rarely a crew + claim.
+    re.compile(r"(?<!\w)تم\s+(?:ال)?(?:اختراق|تهكير|سحب|السيطره\s+علي)\s+(?:هذه\s+)?"
+               r"(?:القناه|قناتكم|الكروب|كروبكم|المجموعه)(?!\w)|"
+               r"(?<![a-z])(?:channel|group)\s+(?:has\s+been|was|is|got)\s+(?:hacked|owned|taken)"),
 )
 
 
@@ -176,8 +217,10 @@ _COMMON_TLDS = (
     "tv|cc|ws|gg|ly|to|ru|uk|us|de|fr|iq|sa|ae|eg|tr|ir|in|cn|news|click|pro|club|vip|win"
 )
 # Obfuscated dots: "x dot com", "x[.]com", "x(dot)com", "x نقطة com", "x,com", "x۔com"
+# (?<!\s) before a leading \s*: without it, a long run of spaces is rescanned
+# from every position (quadratic: a 5 000-space post took 330 ms, found by fuzzing).
 _OBFUSCATED_DOT = re.compile(
-    r"\s*(?:[\[\(\{<]\s*(?:\.|dot|نقطه|نقطة)\s*[\]\)\}>]|\s(?:dot|نقطه|نقطة)\s)\s*"
+    r"(?<!\s)\s*(?:[\[\(\{<]\s*(?:\.|dot|نقطه|نقطة)\s*[\]\)\}>]|\s(?:dot|نقطه|نقطة)\s)\s*"
     r"|[。．｡․۔·•∙]"
 )
 _COMMA_DOT = re.compile(r"(?<=\w)\s*[,،]\s*(?=(?:" + _COMMON_TLDS + r")\b)")
@@ -282,49 +325,155 @@ def count_hashtags(text: str) -> int:
 _WORD = re.compile(r"\w+")
 
 
-class WordMatcher:
-    """Forbidden words as hash sets: the text is split into words once and
-    every word / word-pair / … is a set lookup, so the cost depends on the
-    post's length, not on how many words are banned (thousands are fine).
-    Whole-word, case and diacritic insensitive; entries containing symbols
-    ("+18", "don't …") fall back to a plain substring check."""
+class _Automaton:
+    """Aho-Corasick: every pattern is found in ONE pass over the input,
+    whatever the number of patterns (tens of thousands are fine)."""
 
-    __slots__ = ("_phrases", "_max_n", "_substr", "_original")
+    __slots__ = ("_goto", "_fail", "_out")
+
+    def __init__(self, patterns: dict[tuple, str]):
+        goto: list[dict] = [{}]
+        out: list[str | None] = [None]
+        for seq, label in patterns.items():
+            node = 0
+            for sym in seq:
+                nxt = goto[node].get(sym)
+                if nxt is None:
+                    nxt = len(goto)
+                    goto[node][sym] = nxt
+                    goto.append({})
+                    out.append(None)
+                node = nxt
+            out[node] = out[node] or label
+        fail = [0] * len(goto)
+        queue = list(goto[0].values())
+        for node in queue:  # breadth-first: parents get their fail link first
+            for sym, child in goto[node].items():
+                f = fail[node]
+                while f and sym not in goto[f]:
+                    f = fail[f]
+                fail[child] = goto[f].get(sym, 0) if goto[f].get(sym, 0) != child else 0
+                if out[child] is None:
+                    out[child] = out[fail[child]]  # a shorter pattern ending here
+                queue.append(child)
+        self._goto, self._fail, self._out = goto, fail, out
+
+    def find(self, seq) -> str | None:
+        goto, fail, out = self._goto, self._fail, self._out
+        state = 0
+        for sym in seq:
+            while state and sym not in goto[state]:
+                state = fail[state]
+            state = goto[state].get(sym, 0)
+            if out[state] is not None:
+                return out[state]
+        return None
+
+
+class WordMatcher:
+    """Forbidden words and phrases, matched in a single pass.
+
+    Plain words/phrases: an Aho-Corasick automaton over WORDS (so matches are
+    whole words: "كس" never fires inside "كسرت"). Entries containing symbols
+    ("+18", "don't …"): a second automaton over characters. Cost depends on
+    the post's length only, not on how many words are banned. Case, diacritic
+    and disguise insensitive (input is normalize_words() text)."""
+
+    __slots__ = ("_words", "_chars", "_n")
 
     def __init__(self, words: list[str]):
-        self._original: dict[str, str] = {}
-        self._phrases: set[str] = set()
-        self._substr: list[str] = []
-        self._max_n = 1
+        phrases: dict[tuple, str] = {}
+        subs: dict[tuple, str] = {}
         for w in words:
             n = " ".join(normalize_words(w).split())
             if not n:
                 continue
-            self._original.setdefault(n, w)
             if any(not (c.isalnum() or c.isspace()) for c in n):
-                self._substr.append(n)
+                subs.setdefault(tuple(n), w)
             else:
-                self._phrases.add(n)
-                self._max_n = max(self._max_n, n.count(" ") + 1)
+                phrases.setdefault(tuple(n.split(" ")), w)
+        self._n = len(phrases) + len(subs)
+        self._words = _Automaton(phrases) if phrases else None
+        self._chars = _Automaton(subs) if subs else None
 
     def find(self, normalized_words_text: str) -> str | None:
-        tokens = _WORD.findall(normalized_words_text)
-        phrases, max_n = self._phrases, self._max_n
-        for i, tok in enumerate(tokens):
-            if tok in phrases:
-                return self._original[tok]
-            joined = tok
-            for j in range(i + 1, min(i + max_n, len(tokens))):
-                joined += " " + tokens[j]
-                if joined in phrases:
-                    return self._original[joined]
-        for sub in self._substr:
-            if sub in normalized_words_text:
-                return self._original[sub]
+        if self._words is not None:
+            hit = self._words.find(_WORD.findall(normalized_words_text))
+            if hit is not None:
+                return hit
+        if self._chars is not None:
+            return self._chars.find(normalized_words_text)
         return None
 
     def __len__(self) -> int:
-        return len(self._original)
+        return self._n
+
+
+_NON_LETTER = re.compile(r"[\W\d_]+")
+
+
+# Emoji, pictographs and decorative symbols (put between words to break
+# phrase detection: "اختراق ✨ القناة") and variation selectors.
+_SYMBOLS_RE = _char_class([cp for cp in range(0x2000, 0x10000) if unicodedata.category(chr(cp)) in ("So", "Sk", "Co")]
+                          + list(range(0x1F000, 0x1FB00)) + list(range(0xFE00, 0xFE10)))
+# One separator between two word characters: "t.m,e" "e|x|am" "ا/خ/ت" "اخ+تك" "h-a-c-k".
+_INWORD_SEP = re.compile(r"(?<=\w)[,|+*·،؛~\-\\/'\"`^!;_]+(?=\w)")
+# A dot between ARABIC letters is never a link (a domain ends in Latin letters).
+_ARABIC_DOT = re.compile(r"(?<=[\u0621-\u064a])[.]+(?=[\u0621-\u064a])")
+# Separators glued to a dot inside a word: "t،.m" "e|.c" (spaces are never removed:
+# "hello. world" must stay two words).
+_DOT_SEP = re.compile(r"(?<=\w)[,|+*·،؛~\-\\/'\"`^!;_]*\.[,|+*·،؛~\-\\/'\"`^!;_]*(?=\w)")
+# Leftover separators (at a word's edge: "اختراق/ القناة/") become spaces.
+_LOOSE_SEP = re.compile(r"[,|+*·،؛~\-\\/'\"`^!;_]+")
+# Three or more single letters split by spaces or dots: "h a c k e d", "k  a  s  r  a", "h.a.c.k".
+_SPELLED = re.compile(r"(?<![\w.])\w(?:[ .]+\w){2,}(?![\w.])")
+_SPACES = re.compile(r"\s+")
+# A dot after an Arabic word, before a space: "كس. اختك".
+_ARABIC_END_DOT = re.compile(r"(?<=[\u0621-\u064a])\.+(?=\s|$)")
+# Digits used as Latin letters inside a Latin word: "c0m", "fac3book" (not "2.5m").
+_LEET = re.compile(r"(?<=[a-z])[03457](?=[a-z])")
+_LEET_MAP = str.maketrans("03457", "oeast")
+# English chopped into fragments: "ha ck e d b y te am h e ll".
+_FRAGMENTS = re.compile(r"(?<![a-z])[a-z]{1,4}(?:[ .]+[a-z]{1,4}){3,}(?![a-z])")
+_RAID_WORDS = re.compile(r"(hacked|hacker|hacking|owned|team)")
+
+
+def _join_fragments(m: re.Match) -> str:
+    parts = re.split(r"[ .]+", m.group())
+    if sum(len(p) <= 2 for p in parts) * 2 < len(parts):
+        return m.group()  # ordinary short words, not a chopped-up word
+    return " " + _RAID_WORDS.sub(r" \1 ", "".join(parts)).replace(" hacked by", " hacked by") + " "
+
+
+_AR_FRAGMENTS = re.compile(r"(?<![\u0621-\u064a])[\u0621-\u064a]{1,2}(?:\s+[\u0621-\u064a]{1,2}){2,}(?![\u0621-\u064a])")
+
+
+def _join_ar_fragments(m: re.Match) -> str:
+    parts = m.group().split()
+    if sum(len(p) == 1 for p in parts) * 2 < len(parts):
+        return m.group()  # "يا ما في": ordinary short words
+    return "".join(parts)
+
+
+def compact(text: str) -> str:
+    """A second view of a normalized text with the usual "split it so the
+    filter misses it" tricks undone: emoji between words removed, separators
+    inside words removed, spelled-out letters joined. Used in addition to
+    (never instead of) the normal view."""
+    t = _SYMBOLS_RE.sub(" ", text)
+    t = _ARABIC_DOT.sub("", _INWORD_SEP.sub("", _DOT_SEP.sub(".", t)))
+    t = _LOOSE_SEP.sub(" ", _ARABIC_END_DOT.sub(" ", t))
+    t = _LEET.sub(lambda m: m.group().translate(_LEET_MAP), t)
+    t = _SPELLED.sub(lambda m: m.group().replace(" ", "").replace(".", ""), t)
+    t = _FRAGMENTS.sub(_join_fragments, t)
+    t = _AR_FRAGMENTS.sub(_join_ar_fragments, t)
+    return _SPACES.sub(" ", t).strip()
+
+
+def skeleton(folded: str) -> str:
+    """Letters only (normalized, folded text): the identity of a text
+    regardless of spacing, punctuation, digits, emoji and decoration."""
+    return _NON_LETTER.sub("", folded)
 
 
 # --------------------------------------------------------- raid samples

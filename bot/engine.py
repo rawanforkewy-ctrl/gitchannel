@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from aiogram.types import Message
@@ -39,9 +39,68 @@ class Verdict:
     burst: tuple[int, ...] = ()  # extra message ids to delete (flood)
     detail: str = ""
     critical: bool = False  # raid post: emergency immediately
+    ref: str = ""  # feedback token (owner's correct / mistake buttons)
+    observe: bool = False  # the rule is in observe mode: report, do not delete
+    soft: bool = False  # not sure enough to punish the author (borderline media check)
 
     def label(self, lang: str) -> str:
         return t(lang, self.code) + (f" ({self.detail})" if self.detail else "")
+
+
+# Verdict code -> the switch (or setting) that produced it.
+_CODE_RULE = {
+    "v.kasra": "anti_kasra", "v.raid": "anti_raid", "v.similar": "anti_similar", "v.profanity": "block_profanity",
+    "v.link": "block_links", "v.phone": "block_phone_numbers", "v.mention": "anti_mass_mention",
+    "v.hashtag": "anti_spam_hashtags", "v.duplicate": "anti_duplicate", "v.flood": "anti_flood",
+    "v.edit_media": "block_edited_media", "v.edit_text": "block_edited_text", "v.edit_caption": "block_edited_text",
+    "v.unsigned": "block_channel_posts", "v.empty": "block_empty", "v.nsfw": "block_nsfw",
+    "v.raid_media": "anti_raid",
+}
+# Verdicts that mean "a raid post": their text and media are remembered.
+RAID_CODES = frozenset({"v.kasra", "v.raid", "v.similar", "v.raid_media"})
+
+
+def evaluate_ocr(text: str, store: Store) -> Verdict | None:
+    """Text read from pictures/videos. OCR is noisy ("a.bc" appears out of
+    nothing), so only rules that need a strong signal run on it: raid words,
+    raid samples, insults, forbidden words and Telegram links/handles (raids
+    advertise their channel). Never ordinary "x.yy" link detection."""
+    s, f = store.settings, store.settings["flags"]
+    obs = s["observe"]
+    folded = d.fold_arabic(d.normalize(text)) if text.strip() else ""
+    if not folded:
+        return None
+    crit = f["raid_emergency"]
+    alt = d.compact(folded)
+
+    def v(code: str, rule: str, stat: str = "words", critical: bool = False) -> Verdict:
+        return Verdict(code, stat, detail="OCR", critical=critical and rule not in obs, observe=rule in obs)
+
+    if f["anti_kasra"] and (d.kasra_in(folded) or d.kasra_in(alt)):
+        return v("v.kasra", "anti_kasra", critical=crit)
+    if f["anti_raid"] and max(d.raid_score_in(folded), d.raid_score_in(alt)) >= 3:
+        return v("v.raid", "anti_raid", critical=crit)
+    if f["anti_similar"] and len(store.samples) and store.samples.find(folded, s["similarity_threshold"]):
+        return v("v.similar", "anti_similar", critical=crit)
+    if f["block_profanity"] and d.profanity_in(folded):
+        return v("v.profanity", "block_profanity")
+    if s["forbidden_words_enabled"] and len(store.matcher) and store.matcher.find(folded):
+        return Verdict("v.word", "words", detail="OCR")
+    if f["block_links"] and _TG_LINK.search(folded):
+        return v("v.link", "block_links", "links")
+    return None
+
+
+_TG_LINK = re.compile(r"(?:t\.me|telegram\.me|telegram\.dog)\s*/\s*[a-z0-9_+]{3,}|(?<![\w@])@[a-z][a-z0-9_]{4,31}(?![\w])")
+
+
+def rule_key(code: str) -> str:
+    return code[2:] if code.startswith("f.") else _CODE_RULE.get(code, code)
+
+
+# Settings-based rules have no observe mode; the observe pass switches them off.
+_OBSERVE_OFF = {"image_mode": "allow", "english_mode": "disabled", "forbidden_words_enabled": False,
+                "max_length": 0, "max_emoji": 0, "quiet_hours": None}
 
 
 _QUOTE_ENTITIES = frozenset({"blockquote", "expandable_blockquote"})
@@ -78,6 +137,10 @@ def _url_ok(url: str, wl: re.Pattern | None) -> bool:
     return not d.contains_link(rest) and rest.strip() == ""
 
 
+def _unlisted(text: str, wl: re.Pattern | None) -> str:
+    return wl.sub(" ", text) if wl is not None else text
+
+
 def _link_violation(c: Content, text: str, wl: re.Pattern | None) -> bool:
     for url in c.urls:
         if not _url_ok(url, wl):
@@ -103,7 +166,7 @@ def _in_quiet_hours(window: list | None, offset: float) -> bool:
     return start <= hour < end if start < end else (hour >= start or hour < end)
 
 
-def _exempt(actor: Actor, store: Store) -> bool:
+def is_exempt(actor: Actor, store: Store) -> bool:
     """Full exemption only for an admin whose identity the live admin list
     confirmed: a signature alone is just a name anyone can copy."""
     if actor.kind != "admin" or actor.user_id is None or not actor.verified:
@@ -113,11 +176,31 @@ def _exempt(actor: Actor, store: Store) -> bool:
 
 
 def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None) -> Verdict | None:
-    """rates=None skips flood/duplicate tracking (edits and /test)."""
-    if _exempt(actor, store):
+    """rates=None skips flood/duplicate tracking (edits and /test).
+
+    Rules in observe mode never delete: they are switched off for the real
+    pass (so an observed rule can never hide a real violation behind it),
+    then checked alone in a second pass whose hit is only reported."""
+    if is_exempt(actor, store):
         return None
     s = store.settings
+    obs = s["observe"]
+    if not obs:
+        return _evaluate(m, actor, store, rates, s, s["flags"])
     f = s["flags"]
+    v = _evaluate(m, actor, store, rates, s, {k: on and k not in obs for k, on in f.items()})
+    if v:
+        return v
+    watched = {k: on and k in obs for k, on in f.items()}
+    if not any(watched.values()):
+        return None
+    probe_rates = rates if watched["anti_flood"] or watched["anti_duplicate"] else None
+    v = _evaluate(m, actor, store, probe_rates, dict(s, **_OBSERVE_OFF), watched)
+    return replace(v, observe=True, critical=False) if v else None
+
+
+def _evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None, s: dict,
+              f: dict) -> Verdict | None:
     admin = actor.is_active_admin
     c = extract(m)  # every visible text, URL and embedded media kind
     ents = c.entity_types
@@ -133,17 +216,24 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
     raw = c.text
     text = d.normalize(raw) if raw else ""
     folded = d.fold_arabic(text) if text else ""
+    # Second view with split-word tricks undone (emoji between words,
+    # separators inside words, spelled-out letters). Checked in addition.
+    alt = d.compact(folded) if folded else ""
+    views = (folded,) if alt == folded else (folded, alt)
     if folded:
         crit = f["raid_emergency"]
-        if f["anti_kasra"] and d.kasra_in(folded):
-            return Verdict("v.kasra", "words", critical=crit)
-        if f["anti_raid"] and d.raid_score_in(folded) >= 3:
-            return Verdict("v.raid", "words", critical=crit)
+        for view in views:
+            if f["anti_kasra"] and d.kasra_in(view):
+                return Verdict("v.kasra", "words", critical=crit)
+            if f["anti_raid"] and d.raid_score_in(view) >= 3:
+                return Verdict("v.raid", "words", critical=crit)
+        if f["anti_similar"] and store.sample_keys and d.skeleton(folded) in store.sample_keys:
+            return Verdict("v.similar", "words", detail="100%", critical=crit)  # a known raid text, re-posted
         if f["anti_similar"] and len(store.samples):
-            hit = store.samples.find(folded, s["similarity_threshold"])
+            hit = store.samples.find(views[-1], s["similarity_threshold"])
             if hit:
                 return Verdict("v.similar", "words", detail=f"{int(hit[0] * 100)}%", critical=crit)
-        if f["block_profanity"] and d.profanity_in(folded):
+        if f["block_profanity"] and any(d.profanity_in(v) for v in views):
             return Verdict("v.profanity", "words")
 
     # ---- media types (top-level and embedded in rich messages)
@@ -196,7 +286,8 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
 
     # ---- links (text, hidden links, buttons, rich-message links, previews)
     if f["block_links"] and not (f["links_admins_only"] and admin):
-        if _link_violation(c, text, _whitelist(tuple(s["link_whitelist"]))):
+        wl = _whitelist(tuple(s["link_whitelist"]))
+        if _link_violation(c, text, wl) or (alt != folded and d.contains_link(d.compact(_unlisted(text, wl)))):
             return Verdict("v.link", "links")
 
     if f["block_usernames"] and ("mention" in ents or "mention" in c.kinds or d.contains_username(text)):
@@ -218,7 +309,7 @@ def evaluate(m: Message, actor: Actor, store: Store, rates: d.RateTracker | None
         if f["block_phone_numbers"] and (d.contains_phone(text) or "phone" in c.kinds):
             return Verdict("v.phone", "links")
         if s["forbidden_words_enabled"] and len(store.matcher):
-            hit = store.matcher.find(folded)
+            hit = store.matcher.find(folded) or (alt != folded and store.matcher.find(alt))
             if hit:
                 return Verdict("v.word", "words", detail=hit)
         mode = s["english_mode"]
@@ -255,16 +346,17 @@ def evaluate_edit(m: Message, actor: Actor, store: Store) -> Verdict | None:
     Buttons changed by a reactions/comments bot are not. When the original
     is unknown (older than the bot's records) we do not guess: the content
     rules still run on the edited post."""
-    if _exempt(actor, store):
+    if is_exempt(actor, store):
         return None
-    f = store.settings["flags"]
+    f, obs = store.settings["flags"], store.settings["observe"]
     old = store.post_record(m.chat.id, m.message_id)
     if old is None:
         return None
     old_fp, old_media = old
     new_media = media_signature(m)
     if new_media != old_media and f["block_edited_media"]:
-        return Verdict("v.edit_media", "edits_blocked")
+        return Verdict("v.edit_media", "edits_blocked", observe="block_edited_media" in obs)
     if text_fingerprint(m) != old_fp and f["block_edited_text"]:
-        return Verdict("v.edit_caption" if new_media else "v.edit_text", "edits_blocked")
+        return Verdict("v.edit_caption" if new_media else "v.edit_text", "edits_blocked",
+                       observe="block_edited_text" in obs)
     return None

@@ -55,6 +55,15 @@ async def check(guard, lang: str) -> tuple[int, list[tuple[int, str]]]:
         issues.append((10, t(lang, "health.emergency")))
     if f["dry_run"]:
         issues.append((20, t(lang, "health.dry")))
+    from . import nsfw
+
+    if f["block_nsfw"] and not nsfw.engine.available():
+        issues.append((10, t(lang, "health.nsfw_missing")))
+    elif f["block_nsfw"] and nsfw._classifier_path() is None:
+        issues.append((3, t(lang, "health.nsfw_one_model")))
+    observed = [k for k in s["observe"] if f.get(k)]
+    if observed:
+        issues.append((min(15, 3 * len(observed)), t(lang, "health.observe", n=len(observed))))
     if s["forbidden_words_enabled"] and not st.words:
         issues.append((3, t(lang, "health.words_empty")))
     if not f["watch_admins"]:

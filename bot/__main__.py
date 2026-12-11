@@ -19,17 +19,20 @@ from .handlers import channel, commands, panel, publish
 from .storage import Store
 from .access import install_private_access
 from .icons import ic
-from .net import SafeRequests
+from .monitor import Monitor
+from .net import PriorityGate, SafeRequests
 
 log = logging.getLogger("bot")
 
 COMMANDS = {
     "ar": [("panel", "لوحة التحكم"), ("health", "فحص الصحة"), ("post", "نشر آمن عبر البوت"),
-           ("test", "فحص نص قبل نشره"), ("learn", "حفظ عينة كسرة"), ("emergency", "وضع الطوارئ"),
+           ("test", "فحص نص قبل نشره"), ("scan", "فحص صورة/فيديو (إباحي)"), ("learn", "حفظ عينة كسرة"),
+           ("emergency", "وضع الطوارئ"), ("perf", "الأداء والدقة"), ("status", "حالة السيرفر"),
            ("stats", "الإحصائيات"), ("logs", "السجلات"), ("backup", "نسخة احتياطية"), ("lang", "English"),
            ("help", "المساعدة")],
     "en": [("panel", "Control panel"), ("health", "Health check"), ("post", "Publish safely via the bot"),
-           ("test", "Test a text"), ("learn", "Save a raid sample"), ("emergency", "Emergency mode"),
+           ("test", "Test a text"), ("scan", "Check a picture/video (porn)"), ("learn", "Save a raid sample"),
+           ("emergency", "Emergency mode"), ("perf", "Speed & accuracy"), ("status", "Server status"),
            ("stats", "Statistics"), ("logs", "Logs"), ("backup", "Backup"), ("lang", "العربية"),
            ("help", "Help")],
 }
@@ -45,8 +48,9 @@ async def _safe(coro, what: str) -> None:
 async def _maintenance(guard: Guard) -> None:
     """Every 5 minutes: housekeeping, rights watchdog, identity lock (description /
     username have no service message), admin renames, daily report, health score."""
-    from . import health, sentinel
+    from . import health, scanner, sentinel
 
+    await _safe(scanner.warm(), "Media worker start")  # models loaded before the first picture arrives
     await _safe(guard.validate_channels(), "Channel validation")
     await _safe(sentinel.watch_names(guard), "Name snapshot")
     while True:
@@ -79,9 +83,12 @@ async def main() -> None:
     await store.start()
 
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
-    bot.session.middleware(SafeRequests())
+    gate = PriorityGate()
+    bot.session.middleware(SafeRequests(gate))
     await ic.load(bot, store.settings.get("emoji_set") or cfg.custom_emoji_set)
     guard = Guard(bot, store, cfg)
+    guard.gate = gate
+    guard.monitor = Monitor(guard)
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
     install_private_access(dp)
@@ -92,6 +99,7 @@ async def main() -> None:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in cmds],
                                   scope=BotCommandScopeAllPrivateChats(), language_code=lang_code)
     maint = asyncio.create_task(_maintenance(guard))
+    watch = asyncio.create_task(guard.monitor.run())
     log.info("Protecting channels %s | owners %s | %d admins | %d words",
              list(guard.channel_ids), sorted(cfg.owner_ids), len(store.admins), len(store.words))
     try:
@@ -108,7 +116,11 @@ async def main() -> None:
                     await health.cleanup()
     finally:
         maint.cancel()
+        watch.cancel()
         await guard.drain()
+        from .workers import pool
+
+        pool.shutdown()
         await store.close()
         await bot.session.close()
 

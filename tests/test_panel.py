@@ -84,6 +84,10 @@ class Recorder:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    return make_env(tmp_path, monkeypatch)
+
+
+def make_env(tmp_path, monkeypatch):
     rec = Recorder()
     monkeypatch.setattr(Bot, "__call__", lambda self, method, request_timeout=None: rec(self, method))
 
@@ -262,7 +266,7 @@ def test_dashboard_hubs_and_new_sections(env):
     dp, bot, guard, rec = env
     data = ["p:main", "p:hp", "p:hs", "p:hy", "p:watch", "p:samples", "p:sig", "p:publish", "p:adv",
             "sig:alert", "f:watch_renames", "f:watch_renames", "f:dry_run", "f:daily_report", "fs:anti_similar",
-            "fs:anti_similar", "f:lock_identity", "id:save", "hl", "sm:clear", "noop", "f:ocr_images",
+            "fs:anti_similar", "fs:anti_similar", "f:lock_identity", "id:save", "hl", "sm:clear", "noop", "f:ocr_images",
             "f:block_cyrillic", "g:languages", "ga:languages:1", "ga:languages:0", "p:channels"]
     feed(dp, bot, *(cb(OWNER, d) for d in data))
     s = guard.store.settings

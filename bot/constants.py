@@ -33,7 +33,11 @@ RULE_GROUPS: dict[str, tuple[str, ...]] = {
         "block_empty",
     ),
 }
-PROTECTION_FLAGS: tuple[str, ...] = tuple(f for flags in RULE_GROUPS.values() for f in flags)
+# Porn / nudity filter (own panel page). block_nsfw is a protection rule; the
+# other two tune it.
+NSFW_FLAGS: tuple[str, ...] = ("block_nsfw", "nsfw_video", "nsfw_emergency")
+PROTECTION_FLAGS: tuple[str, ...] = tuple(f for flags in RULE_GROUPS.values() for f in flags) + ("block_nsfw",)
+NSFW_LEVELS = ("strict", "balanced", "relaxed")
 
 # Admin watch & identity lock (panel section "Watch & identity").
 WATCH_FLAGS: tuple[str, ...] = ("watch_admins", "watch_mass_bans", "watch_renames", "lock_identity",
@@ -42,10 +46,10 @@ WATCH_FLAGS: tuple[str, ...] = ("watch_admins", "watch_mass_bans", "watch_rename
 # owner is told who did it, in case an owner account was taken over.
 SENSITIVE_FLAGS: tuple[str, ...] = ("block_links", "anti_kasra", "anti_raid", "raid_emergency", "anti_similar",
                                     "block_profanity", "watch_admins", "watch_mass_bans", "lock_identity",
-                                    "watch_renames", "anti_flood")
+                                    "watch_renames", "anti_flood", "block_nsfw")
 # Other switches (panel "Advanced").
-EXTRA_FLAGS: tuple[str, ...] = ("dry_run", "daily_report", "archive_posts", "ocr_images")
-ALL_FLAGS: tuple[str, ...] = PROTECTION_FLAGS + WATCH_FLAGS + EXTRA_FLAGS
+EXTRA_FLAGS: tuple[str, ...] = ("dry_run", "daily_report", "archive_posts", "ocr_images", "live_monitor")
+ALL_FLAGS: tuple[str, ...] = PROTECTION_FLAGS + ("nsfw_video", "nsfw_emergency") + WATCH_FLAGS + EXTRA_FLAGS
 
 # Media-type flags -> Message attributes that trigger them.
 MEDIA_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -111,6 +115,11 @@ DEFAULT_FLAGS.update(
     watch_admins=True,
     watch_mass_bans=True,
     watch_renames=True,
+    block_nsfw=True,
+    ocr_images=True,  # text inside pictures, stickers and video frames (raid rules only)
+    live_monitor=True,  # alert the owners when the bot is slow, refused, crashed or short of memory
+    nsfw_video=True,  # sample frames of whole videos/GIFs, not only the thumbnail
+    nsfw_emergency=True,  # near-certain porn (>=90%) locks everything down, like a raid post
 )
 
 IMAGE_MODES = ("allow", "block_all", "admins_only")
@@ -167,7 +176,10 @@ DEFAULT_SETTINGS: dict = {
     "daily_report_hour": 9,
     "archive_chat_id": None,
     "identity": {},  # str(chat_id) -> {"title", "description", "username", "photo": bool}
+    "nsfw_level": "balanced",  # strict | balanced | relaxed
+    "observe": [],  # rule flags in observe mode: hits are reported, nothing is deleted
 }
 
 STAT_KEYS = ("deleted", "edits_blocked", "links", "words", "english", "media", "quotes", "flood",
-             "emergencies", "service", "identity_reverts", "admin_alerts", "dry_run")
+             "emergencies", "service", "identity_reverts", "admin_alerts", "dry_run", "nsfw", "nsfw_scanned",
+             "observed")

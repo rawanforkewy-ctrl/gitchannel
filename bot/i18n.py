@@ -329,7 +329,7 @@ S: dict[str, tuple[str, str]] = {
     'f.dry_run': ('وضع التجربة (يبلّغ بدون حذف)', 'Dry run (report, never delete)'),
     'f.daily_report': ('تقرير يومي', 'Daily report'),
     'f.archive_posts': ('أرشفة كل منشور', 'Archive every post'),
-    'f.ocr_images': ('قراءة النص داخل الصور (OCR)', 'Read text inside images (OCR)'),
+    'f.ocr_images': ('قراءة النص داخل الصور والفيديو والملصقات (OCR)', 'Read text in pictures, videos & stickers (OCR)'),
     'v.similar': ('يشبه كسرة محفوظة', 'Similar to a learned raid'),
     'v.emoji': ('إيموجي أكثر من الحد', 'Too many emoji'),
     'act.dry_run': ('وضع التجربة: ما انحذف شي', 'DRY RUN: nothing was deleted'),
@@ -445,6 +445,132 @@ S: dict[str, tuple[str, str]] = {
     'btn.help': ('المساعدة', 'Help'),
     'identity.keep': ('أنا غيّرتها، احفظ الهوية الجديدة', 'It was me, keep the new identity'),
     'pub.too_many': ('عندك 5 منشورات تنتظر الموافقة. انتظر رد الملاك.', 'You have 5 posts awaiting approval. Wait for the owners.'),
+    # ------------------------------------------------- porn / nudity filter
+    'f.block_nsfw': ('مانع الإباحي والعري', 'Porn & nudity filter'),
+    'f.nsfw_video': ('فحص الفيديو والمتحركات كاملة (6 لقطات)', 'Scan whole videos & GIFs (6 frames)'),
+    'f.nsfw_emergency': ('طوارئ فوراً عند إباحي مؤكد (٩٠٪+)', 'Instant emergency on certain porn (90%+)'),
+    'v.nsfw': ('محتوى إباحي', 'Porn / nudity'),
+    'btn.nsfw': ('مانع الإباحي', 'Porn filter'),
+    'nsfw.title': ('<b>مانع الإباحي</b>', '<b>Porn filter</b>'),
+    'nsfw.ready': ('الحالة: <b>يعمل</b> · {m}', 'Status: <b>working</b> · {m}'),
+    'nsfw.models2': ('نموذجان (كاشف أجزاء الجسم + مصنّف الصورة)', 'two models (body-part detector + picture classifier)'),
+    'nsfw.models1': ('نموذج واحد (كاشف أجزاء الجسم)', 'one model (body-part detector)'),
+    'nsfw.models0': ('جاهز، يتحمّل عند أول صورة', 'ready, loads on the first picture'),
+    'nsfw.missing': ('الحالة: <b>غير متوفر على السيرفر</b> (ثبّت requirements.txt)', 'Status: <b>not available on this server</b> (install requirements.txt)'),
+    'nsfw.counts': ('فُحص: <b>{s}</b> منشور · حُذف: <b>{d}</b>', 'Checked: <b>{s}</b> posts · deleted: <b>{d}</b>'),
+    'nsfw.marks': ('محفوظ كإباحي: {b} · مسموح بعد تقييمك: {o}', 'Remembered as porn: {b} · allowed by you: {o}'),
+    'nsfw.covers': ('يفحص: الصور، الفيديو، المتحركات، الملصقات، الفيديو الدائري، ملفات الصور والفيديو، الصور الحيّة والمدفوعة، صور الرسائل الغنية، والوسائط المقتبسة. الفحص على السيرفر نفسه، ولا تُرسل أي صورة لجهة خارجية.',
+                    'Checks: photos, videos, GIFs, stickers, video notes, image/video files, live and paid photos, pictures in rich messages, and quoted media. Runs on the server itself; no picture is sent anywhere.'),
+    'nsfw.try': ('للتجربة: أرسل صورة للبوت هنا واكتب معها /scan', 'To try it: send a picture here with the caption /scan'),
+    'nsfw.level': ('الحساسية:', 'Sensitivity:'),
+    'nl.strict': ('صارم: حتى الإيحائي (سباحة/داخلية)', 'Strict: also suggestive (swim/lingerie)'),
+    'nl.balanced': ('متوازن: العري والإباحي (موصى به)', 'Balanced: nudity & porn (recommended)'),
+    'nl.relaxed': ('متساهل: الإباحي الصريح فقط', 'Relaxed: explicit porn only'),
+    'nsfw.clear_bad': ('مسح المحفوظ كإباحي ({n})', 'Forget remembered porn ({n})'),
+    'nsfw.clear_ok': ('مسح المسموح ({n})', 'Forget allowed pictures ({n})'),
+    'alert.nsfw': ('نُشر محتوى إباحي مؤكد في «{c}»، وغالباً حساب مشرف مخترق. فُعّل وضع الطوارئ.',
+                   'Certain porn was posted in «{c}», most likely from a hijacked admin account. Emergency mode is on.'),
+    'sens.nsfw_level': ('خفّض حساسية مانع الإباحي إلى «{x}»', 'lowered the porn filter sensitivity to «{x}»'),
+    'sens.observe': ('حوّل «{x}» إلى وضع المراقبة (يبلّغ ولا يحذف)', 'switched «{x}» to observe mode (reports, does not delete)'),
+    'stats.nsfw': ('إباحي', 'porn/nudity'),
+    'health.nsfw_missing': ('مانع الإباحي مفعّل لكن نماذجه غير متوفرة على السيرفر. أعد النشر من Dockerfile.',
+                            'The porn filter is on but its models are missing on the server. Redeploy with the Dockerfile.'),
+    'health.nsfw_one_model': ('مانع الإباحي يشتغل بنموذج واحد بس، فالدقة أقل. أعد النشر من Dockerfile حتى ينزل النموذج الثاني.',
+                              'The porn filter runs with one model only (less accurate). Redeploy with the Dockerfile to get the second model.'),
+    'health.observe': ('{n} قاعدة بوضع المراقبة: تبلّغ ولا تحذف. رجّعها ✅ لما تتأكد من دقتها.',
+                       '{n} rule(s) in observe mode: they report but do not delete. Switch them back to ✅ once you trust them.'),
+    # ------------------------------------------------- observe mode
+    'rules.legend': ('اضغط للتبديل: {on} يحذف ← {eye} مراقبة فقط ← {off} متوقف',
+                     'Tap to switch: {on} deletes → {eye} observe only → {off} off'),
+    'act.observed': ('وضع المراقبة: ما انحذف شي', 'OBSERVE mode: nothing was deleted'),
+    'dash.observe': ('قواعد بوضع المراقبة: <b>{n}</b>', 'Rules in observe mode: <b>{n}</b>'),
+    # ------------------------------------------------- feedback buttons
+    'fb.good': ('صحيح', 'Correct'),
+    'fb.bad': ('خطأ', 'Mistake'),
+    'fb.restore': ('أعد نشره بالقناة', 'Repost it to the channel'),
+    'fb.saved_good': ('سُجّل: الحذف صحيح', 'Saved: correct deletion'),
+    'fb.saved_bad': ('سُجّل كخطأ. يظهر بنسبة الدقة في «الأداء والدقة»', 'Saved as a mistake. It shows in «Speed & accuracy»'),
+    'fb.saved_bad_media': ('سُجّل كخطأ، والصورة صارت مسموحة دائماً', 'Saved as a mistake; this picture is now always allowed'),
+    'fb.expired': ('انتهت صلاحية هذا الزر', 'This button has expired'),
+    'fb.done': ('تم تقييمه من قبل', 'Already rated'),
+    'fb.restored': ('أُعيد نشره', 'Reposted'),
+    # ------------------------------------------------- speed & accuracy
+    'btn.perf': ('الأداء والدقة', 'Speed & accuracy'),
+    'btn.refresh': ('تحديث', 'Refresh'),
+    'perf.reset': ('تصفير القياسات', 'Reset measurements'),
+    'perf.title': ('<b>الأداء والدقة</b>', '<b>Speed & accuracy</b>'),
+    'perf.uptime': ('منذ التشغيل: {v} (الوسيط · أسوأ ٥٪)', 'Since start: {v} (median · worst 5%)'),
+    'perf.eval': ('فحص النص: <b>{m}</b> · {p}', 'Text check: <b>{m}</b> · {p}'),
+    'perf.react': ('من الوصول إلى الحذف: <b>{m}</b> · {p}', 'Arrival to deletion: <b>{m}</b> · {p}'),
+    'perf.delete': ('رد تيليجرام على الحذف: <b>{m}</b> · {p}', 'Telegram delete call: <b>{m}</b> · {p}'),
+    'perf.lag': ('تأخر وصول المنشور من تيليجرام: <b>{m}</b>', 'Post delivery delay from Telegram: <b>{m}</b>'),
+    'perf.nsfw': ('فحص صورة: <b>{m}</b> · تنزيل: {d} · المنشور كامل: {s}', 'Picture check: <b>{m}</b> · download: {d} · whole post: {s}'),
+    'perf.ocr': ('قراءة نص الصورة: <b>{m}</b>', 'Reading text in pictures: <b>{m}</b>'),
+    'perf.counts': ('صور فُحصت: {n} · من الذاكرة: {c} · تخطّي وقت الهجوم: {k}', 'Pictures checked: {n} · from memory: {c} · skipped during a raid: {k}'),
+    'perf.none': ('لا توجد قياسات بعد. تظهر بعد أول المنشورات.', 'No measurements yet. They appear after the first posts.'),
+    'perf.acc': ('<b>الدقة حسب تقييماتك</b> ({ok} صحيح / {bad} خطأ):', '<b>Accuracy from your ratings</b> ({ok} correct / {bad} mistake):'),
+    'perf.acc_none': ('ما قيّمت أي حذف بعد. اضغط «صحيح» أو «خطأ» تحت التنبيهات حتى تظهر دقة كل قاعدة.',
+                      'No deletions rated yet. Tap «Correct» or «Mistake» under alerts to see each rule\'s accuracy.'),
+    'perf.hits': ('<b>أكثر القواعد حذفاً منذ التشغيل:</b>', '<b>Busiest rules since start:</b>'),
+    'perf.observed': ('بلاغات وضع المراقبة: {n}', 'Observe-mode reports: {n}'),
+    # ------------------------------------------------- /scan
+    'scan.usage': ('أرسل صورة أو فيديو أو ملصق مع /scan، أو رُد على وسائط بـ /scan', 'Send a picture, video or sticker with /scan, or reply to media with /scan'),
+    'scan.none': ('ما لقيت صور أو فيديو بهذي الرسالة', 'No picture or video found in this message'),
+    'scan.unavailable': ('مانع الإباحي غير متوفر على هذا السيرفر', 'The porn filter is not available on this server'),
+    'scan.title': ('<b>نتيجة الفحص</b> (الحساسية الحالية: {lv})', '<b>Scan result</b> (current sensitivity: {lv})'),
+    'scan.item': ('{k}: الخطورة <b>{r}%</b> · {d}', '{k}: risk <b>{r}%</b> · {d}'),
+    'scan.parts': ('جزء مكشوف: {p} ({s}%) · إباحي: {x}% · إيحائي: {y}%', 'exposed part: {p} ({s}%) · porn: {x}% · suggestive: {y}%'),
+    'scan.delete': ('ينحذف', 'would be deleted'),
+    'scan.keep': ('يبقى', 'stays'),
+    'scan.levels': ('صارم: {a} · متوازن: {b} · متساهل: {c}', 'strict: {a} · balanced: {b} · relaxed: {c}'),
+    'kind.image': ('صورة', 'Picture'),
+    'kind.video': ('فيديو', 'Video'),
+    'kind.thumb': ('صورة مصغّرة', 'Thumbnail'),
+    # ------------------------------------------------- v5: raid fingerprints
+    'v.raid_media': ('كسرة معروفة (صورة/فيديو/ملصق مطابق)', 'Known raid media (matching picture/video/sticker)'),
+    'samples.learned': ('انحفظت الكسرة: صار عندك {n} نص، و{k} صورة/فيديو جديدة انحفظت بصمتها.',
+                        'Raid saved: {n} texts, and {k} new picture/video fingerprint(s).'),
+    'samples.media': ('بصمات صور/فيديو/ملصقات كسرات: {n}', 'Raid picture/video/sticker fingerprints: {n}'),
+    'samples.clear_media': ('مسح البصمات ({n})', 'Clear fingerprints ({n})'),
+    'fb.saved_bad_raid': ('سُجّل كخطأ، وانمسح النص والصور اللي انحفظت من هذا المنشور', 'Saved as a mistake; the text and pictures learned from this post were forgotten'),
+    'scan.text': ('نص مقروء: «{x}»', 'Text read: «{x}»'),
+    # ------------------------------------------------- v5: live monitor
+    'f.live_monitor': ('مراقبة حيّة: تنبيه عند البطء والرفض والأعطال', 'Live monitor: alert on slowness, refusals, crashes'),
+    'mon.title': ('<b>مراقبة حيّة</b>', '<b>Live monitor</b>'),
+    'mon.slow': ('البوت صار بطيء: الحذف ياخذ {v} (الطبيعي أقل من ثانية).', 'The bot is slow: deleting takes {v} (normally under a second).'),
+    'mon.loop': ('المعالج مشغول: تأخير داخلي {v}. غالباً هجوم أو السيرفر ضعيف.', 'The CPU is busy: internal delay {v}. Probably a raid or an undersized server.'),
+    'mon.lag': ('المنشورات توصل متأخرة من تيليجرام بحدود {v}. شوف حالة الـ webhook.', 'Posts arrive late from Telegram (about {v}). Check the webhook.'),
+    'mon.refused': ('تيليجرام رفض {n} عملية حذف آخر 5 دقايق. آخر سبب: {r}', 'Telegram refused {n} deletions in the last 5 minutes. Last reason: {r}'),
+    'mon.worker': ('عامل فحص الوسائط تعطّل وانعاد تشغيله ({n} مرة). السبب: {r}', 'The media worker failed and was restarted ({n} times). Reason: {r}'),
+    'mon.worker_down': ('عامل فحص الوسائط ما يرد. فحص الإباحي والنص داخل الصور متوقف.', 'The media worker does not answer. Porn and in-picture text checks are stopped.'),
+    'mon.ram': ('الذاكرة قربت تخلص: {u} من {l} ({p}%).', 'Memory is nearly full: {u} of {l} ({p}%).'),
+    'mon.queue': ('طابور الحفظ متراكم: {n} عملية تنتظر.', 'The save queue is backed up: {n} writes waiting.'),
+    'mon.ok': ('رجع طبيعي: {x}', 'Back to normal: {x}'),
+    # ------------------------------------------------- v5: server status
+    'btn.status': ('حالة السيرفر', 'Server status'),
+    'st.title': ('<b>حالة السيرفر</b> (حيّة)', '<b>Server status</b> (live)'),
+    'st.ram': ('الذاكرة: <b>{u}</b> من {l} ({p}%)', 'Memory: <b>{u}</b> of {l} ({p}%)'),
+    'st.ram_proc': ('البوت: {b} · عامل الوسائط: {w}', 'Bot: {b} · media worker: {w}'),
+    'st.cpu': ('المعالج: <b>{p}%</b> من {n} نواة', 'CPU: <b>{p}%</b> of {n} core(s)'),
+    'st.loop': ('تأخير داخلي: {v} · مهام شغالة: {n}', 'Internal delay: {v} · running tasks: {n}'),
+    'st.disk': ('القرص: {u} مستخدم من {t} · قاعدة البيانات: {d}', 'Disk: {u} used of {t} · database: {d}'),
+    'st.worker': ('عامل الوسائط: {s} · فحوصات: {j} · إعادة تشغيل: {r}', 'Media worker: {s} · jobs: {j} · restarts: {r}'),
+    'st.worker_on': ('شغّال', 'running'),
+    'st.worker_off': ('ينتظر أول صورة', 'waiting for the first picture'),
+    'st.models': ('النماذج: {m}/2 · قراءة النص: {o}', 'Models: {m}/2 · text reading: {o}'),
+    'st.queues': ('فحوصات وسائط جارية: {s} · طابور الحفظ: {q} · طلبات تنتظر تيليجرام: {g}', 'Media checks running: {s} · save queue: {q} · requests waiting for Telegram: {g}'),
+    'st.telegram': ('رد تيليجرام على الحذف: {v} · حذف ناجح/مرفوض: {ok}/{bad}', 'Telegram delete response: {v} · deletes ok/refused: {ok}/{bad}'),
+    'st.uptime': ('شغّال من: {v} · {mode} · Python {py}', 'Up for: {v} · {mode} · Python {py}'),
+    'st.alerts': ('آخر تنبيهات المراقبة:', 'Recent monitor alerts:'),
+    'mon.l_slow': ('بطء الحذف', 'slow deletions'),
+    'mon.l_loop': ('ضغط على المعالج', 'CPU pressure'),
+    'mon.l_lag': ('تأخر وصول المنشورات', 'late post delivery'),
+    'mon.l_refused': ('رفض الحذف', 'refused deletions'),
+    'mon.l_ram': ('الذاكرة', 'memory'),
+    'mon.l_queue': ('طابور الحفظ', 'save queue'),
+    'mon.l_worker': ('عامل فحص الوسائط', 'media worker'),
+    'yes': ('نعم', 'yes'),
+    'no': ('لا', 'no'),
 }
 
 HELP = (
@@ -464,6 +590,15 @@ HELP = (
 <b>◈ الكسرات</b>
 /test فحص نص: أي قاعدة يخالف (بدون حذف)
 /learn رد بيه على منشور كسرة حتى يتعلّمه البوت
+
+<b>⑱ مانع الإباحي</b>
+/scan أرسل صورة/فيديو/ملصق مع /scan حتى تشوف نسبة الخطورة
+تحت كل تنبيه زرين: «صحيح» و«خطأ». «خطأ» يسمح بالصورة دائماً ويعطيك زر إعادة النشر.
+
+<b>◎ وضع المراقبة</b>
+أي قاعدة باللوحة: ضغطة ← مراقبة فقط (تبلّغ ولا تحذف)، ضغطة ثانية ← إطفاء.
+/perf سرعة البوت ودقة كل قاعدة حسب تقييماتك
+/status حالة السيرفر الحيّة (الذاكرة، المعالج، القرص)
 
 <b>♜ المشرفين</b>
 /promote <code>رقم</code> · /demote <code>رقم</code>
@@ -498,6 +633,15 @@ Everything is managed here, in private. Easiest start: /panel then «Health chec
 <b>◈ Raids</b>
 /test which rule a text breaks (nothing is deleted)
 /learn reply with it to a raid post so the bot learns it
+
+<b>⑱ Porn filter</b>
+/scan send a picture/video/sticker with /scan to see its risk score
+Every alert has «Correct» and «Mistake» buttons. «Mistake» always allows that picture and offers to repost it.
+
+<b>◎ Observe mode</b>
+Any rule in the panel: one tap → observe only (reports, never deletes), another tap → off.
+/perf bot speed and each rule's accuracy from your ratings
+/status live server status (memory, CPU, disk)
 
 <b>♜ Admins</b>
 /promote <code>id</code> · /demote <code>id</code>

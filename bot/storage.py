@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .constants import DEFAULT_RIGHTS, DEFAULT_SETTINGS, STAT_KEYS, TELEGRAM_RIGHTS
-from .detectors import SampleMatcher, WordMatcher, normalize
+from .detectors import SampleMatcher, WordMatcher, normalize, skeleton
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS posts     (chat_id INTEGER NOT NULL, message_id INTEG
                                       media TEXT, ts REAL NOT NULL, archive_id INTEGER,
                                       PRIMARY KEY (chat_id, message_id));
 CREATE TABLE IF NOT EXISTS samples   (id INTEGER PRIMARY KEY, text TEXT NOT NULL, added_by INTEGER, ts REAL);
+CREATE TABLE IF NOT EXISTS feedback  (id INTEGER PRIMARY KEY, ts REAL, code TEXT NOT NULL, good INTEGER NOT NULL,
+                                      by INTEGER);
+CREATE TABLE IF NOT EXISTS media_marks(fuid TEXT PRIMARY KEY, hash INTEGER, bad INTEGER NOT NULL, by INTEGER,
+                                      ts REAL);
 CREATE INDEX IF NOT EXISTS posts_ts ON posts(ts);
 CREATE INDEX IF NOT EXISTS violations_author ON violations(author_id);
 """
@@ -55,6 +59,14 @@ BUILTIN_RAID_SAMPLES = (
     "Here, this is the game don't play with us - https://t.me/darkhell18",
 )
 LOG_RETENTION_ROWS = 50_000
+MEDIA_MARKS_MAX = 20_000
+OK, PORN, RAID = 0, 1, 2  # media_marks.bad labels
+AUTO_SAMPLES_MAX = 500
+_U64 = (1 << 64) - 1
+
+
+def _signed(h: int) -> int:  # SQLite integers are signed 64-bit
+    return h - (1 << 64) if h >= 1 << 63 else h
 
 
 @dataclass(slots=True)
@@ -126,8 +138,26 @@ class Store:
             self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('samples_seeded', '1')")
             self.sample_texts = list(BUILTIN_RAID_SAMPLES)
         self.samples = SampleMatcher(self.sample_texts)
+        self.sample_keys = self._keys(self.sample_texts)
         self.stats: dict[str, int] = dict.fromkeys(STAT_KEYS, 0)
         self.stats.update(dict(self._conn.execute("SELECT key, value FROM stats")))
+
+        # Pictures judged by owners (or by the NSFW models with near certainty):
+        # file ids for instant decisions, picture fingerprints for re-uploads.
+        # Raid fingerprints: pictures/videos/stickers of known raid posts.
+        self.media_bad: set[str] = set()
+        self.media_ok: set[str] = set()
+        self.media_raid: set[str] = set()
+        self.hash_bad: list[int] = []
+        self.hash_ok: list[int] = []
+        self.hash_raid: list[int] = []
+        sets = {OK: (self.media_ok, self.hash_ok), PORN: (self.media_bad, self.hash_bad),
+                RAID: (self.media_raid, self.hash_raid)}
+        for fuid, h, label in self._conn.execute("SELECT fuid, hash, bad FROM media_marks ORDER BY ts"):
+            ids, hashes = sets.get(label, sets[PORN])
+            ids.add(fuid)
+            if h is not None:
+                hashes.append(h & _U64)
 
         self.co_owners: dict[int, str] = dict(self._conn.execute("SELECT user_id, name FROM co_owners"))
         self.langs: dict[int, str] = dict(self._conn.execute("SELECT user_id, lang FROM prefs"))
@@ -137,6 +167,14 @@ class Store:
             self.settings["alert_template"] = ""  # old built-in default -> language-aware default
         if not isinstance(self.settings.get("emergency_counters"), dict):
             self.settings["emergency_counters"] = {}
+        if "v5_defaults" not in meta:  # v5: text reading covers every media type and is on by default
+            if "settings" in meta:  # an existing install: switch it on once (fresh installs have it by default)
+                self.settings["flags"]["ocr_images"] = True
+                self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('settings', ?)", (json.dumps(self.settings),))
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('v5_defaults', '1')")
+        if not isinstance(self.settings.get("observe"), list):
+            self.settings["observe"] = []
+        self.settings["observe"] = [k for k in self.settings["observe"] if k in DEFAULT_SETTINGS["flags"]]
         self.settings["flags"] = {k: v for k, v in self.settings["flags"].items() if k in DEFAULT_SETTINGS["flags"]}
 
         # message_id -> (text, media signature) for edit detection; bounded.
@@ -191,8 +229,32 @@ class Store:
 
     def toggle_flag(self, flag: str) -> bool:
         self.settings["flags"][flag] = new = not self.settings["flags"].get(flag, False)
+        self._unobserve(flag)
         self.save_settings()
         return new
+
+    def rule_state(self, flag: str) -> str:
+        """"on" (deletes), "observe" (reports only) or "off"."""
+        if not self.settings["flags"].get(flag):
+            return "off"
+        return "observe" if flag in self.settings["observe"] else "on"
+
+    def cycle_rule(self, flag: str) -> str:
+        """on -> observe -> off -> on. Returns the new state."""
+        state = self.rule_state(flag)
+        if state == "on":
+            self.settings["observe"] = [*self.settings["observe"], flag]
+        elif state == "observe":
+            self.settings["flags"][flag] = False
+            self._unobserve(flag)
+        else:
+            self.settings["flags"][flag] = True
+        self.save_settings()
+        return self.rule_state(flag)
+
+    def _unobserve(self, flag: str) -> None:
+        if flag in self.settings["observe"]:
+            self.settings["observe"] = [k for k in self.settings["observe"] if k != flag]
 
     def bind_channel(self, chat_id: int) -> None:
         self.add_channel(chat_id)
@@ -300,6 +362,63 @@ class Store:
             "SELECT chat_id, COUNT(*) FROM violations WHERE chat_id IS NOT NULL GROUP BY chat_id ORDER BY 2 DESC"
         ).fetchall()
 
+    # ---------------------------------------------------- feedback & media
+    def add_feedback(self, code: str, good: bool, by: int) -> None:
+        self._w("INSERT INTO feedback (ts, code, good, by) VALUES (?,?,?,?)", (time.time(), code, int(good), by))
+
+    def feedback_stats(self) -> list[tuple[str, int, int]]:
+        """[(verdict code, correct, mistakes)], most judged first."""
+        return self._ro.execute("SELECT code, SUM(good), SUM(1 - good) FROM feedback GROUP BY code "
+                                "ORDER BY COUNT(*) DESC").fetchall()
+
+    def mark_media(self, fuid: str, h: int | None, bad: bool, by: int) -> None:
+        """Remember a picture as porn (bad) or as a confirmed false alarm."""
+        bad = bool(bad)
+        add, drop = (self.media_bad, self.media_ok) if bad else (self.media_ok, self.media_bad)
+        add.add(fuid)
+        drop.discard(fuid)
+        if h is not None:
+            h &= _U64
+            keep, other = (self.hash_bad, self.hash_ok) if bad else (self.hash_ok, self.hash_bad)
+            other[:] = [x for x in other if x != h]
+            if h not in keep:
+                keep.append(h)
+        self._w("INSERT OR REPLACE INTO media_marks VALUES (?,?,?,?,?)",
+                (fuid, None if h is None else _signed(h), int(bad), by, time.time()))
+
+    def clear_media_marks(self, label: int) -> int:
+        """label: OK, PORN or RAID (True/False still mean PORN/OK)."""
+        label = int(label)
+        if label == RAID:
+            n = len(self.media_raid)
+            self.media_raid, self.hash_raid = set(), []
+        elif label == PORN:
+            n = len(self.media_bad)
+            self.media_bad, self.hash_bad = set(), []
+        else:
+            n = len(self.media_ok)
+            self.media_ok, self.hash_ok = set(), []
+        self._w("DELETE FROM media_marks WHERE bad=?", (label,))
+        return n
+
+    def mark_raid(self, fuid: str, h: int | None, by: int) -> None:
+        """Remember a picture/video/sticker of a raid post: posting it again is
+        caught instantly, even re-uploaded in another size or quality."""
+        self.media_raid.add(fuid)
+        if h is not None:
+            h &= _U64
+            if h not in self.hash_raid:
+                self.hash_raid.append(h)
+        self._w("INSERT OR REPLACE INTO media_marks VALUES (?,?,?,?,?)",
+                (fuid, None if h is None else _signed(h), RAID, by, time.time()))
+
+    def unmark_raid(self, fuid: str, h: int | None) -> None:
+        self.media_raid.discard(fuid)
+        if h is not None:
+            h &= _U64
+            self.hash_raid[:] = [x for x in self.hash_raid if x != h]
+        self._w("DELETE FROM media_marks WHERE fuid=? AND bad=?", (fuid, RAID))
+
     # ------------------------------------------------------- owners & prefs
     def add_co_owner(self, user_id: int, name: str, by: int) -> None:
         self.co_owners[user_id] = name
@@ -350,6 +469,9 @@ class Store:
             elif type(v) is type(DEFAULT_SETTINGS[k]):
                 self.settings[k] = v
         self.settings["flags"].update(flags)
+        self.settings["observe"] = [k for k in self.settings["observe"] if k in DEFAULT_SETTINGS["flags"]]
+        if self.settings["nsfw_level"] not in ("strict", "balanced", "relaxed"):
+            self.settings["nsfw_level"] = DEFAULT_SETTINGS["nsfw_level"]
         self.save_settings()
         for chat_id in data.get("channels", []):
             self.add_channel(int(chat_id))
@@ -386,6 +508,8 @@ class Store:
         for table in ("violations", "audit"):
             self._w(f"DELETE FROM {table} WHERE id <= (SELECT MAX(id) FROM {table}) - ?", (LOG_RETENTION_ROWS,))
         self._w("DELETE FROM posts WHERE ts < ?", (time.time() - POST_RETENTION_DAYS * 86400,))
+        self._w("DELETE FROM media_marks WHERE fuid NOT IN (SELECT fuid FROM media_marks ORDER BY ts DESC LIMIT ?)",
+                (MEDIA_MARKS_MAX,))
 
     # ----------------------------------------------------------- edit cache
     def remember_post(self, chat_id: int, message_id: int, fp: str, media: str | None) -> None:
@@ -420,18 +544,45 @@ class Store:
         return [r[0] for r in reversed(rows)]
 
     # ---------------------------------------------------------- raid samples
+    @staticmethod
+    def _keys(texts: list[str]) -> set[str]:
+        """Letters-only skeletons: the same raid text re-posted with other
+        spacing, punctuation, emoji or diacritics has the same skeleton."""
+        from .detectors import fold_arabic
+
+        keys = set()
+        for text in texts:
+            k = skeleton(fold_arabic(normalize(text)))
+            if len(k) >= 6:
+                keys.add(k)
+        return keys
+
     def add_sample(self, text: str, by: int) -> bool:
         text = text.strip()[:4000]
         if not text or text in self.sample_texts:
             return False
+        if by == 0 and len(self.sample_texts) >= AUTO_SAMPLES_MAX:
+            return False  # automatic learning is capped; owners can always add more
         self.sample_texts.append(text)
         self.samples = SampleMatcher(self.sample_texts)
+        self.sample_keys = self._keys(self.sample_texts)
         self._w("INSERT INTO samples (text, added_by, ts) VALUES (?,?,?)", (text, by, time.time()))
+        return True
+
+    def remove_sample(self, text: str) -> bool:
+        text = text.strip()[:4000]
+        if text not in self.sample_texts:
+            return False
+        self.sample_texts = [x for x in self.sample_texts if x != text]
+        self.samples = SampleMatcher(self.sample_texts)
+        self.sample_keys = self._keys(self.sample_texts)
+        self._w("DELETE FROM samples WHERE text=?", (text,))
         return True
 
     def clear_samples(self) -> None:
         self.sample_texts = []
         self.samples = SampleMatcher([])
+        self.sample_keys = set()
         self._w("DELETE FROM samples")
 
     # ---------------------------------------------------------------- seeding

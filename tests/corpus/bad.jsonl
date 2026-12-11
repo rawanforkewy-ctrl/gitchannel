@@ -1,0 +1,43 @@
+{"text": "ذكرى ستخلد وتكتب في أعماق كس أمكم بكسرة من العظماء - Team Hell - https://t.me/darkhell18", "why": "builtin raid"}
+{"text": "ذُكرى ستَخلد وتُكتب\nفي أعماق كس أمكم بكسرة من ألعظماء\n- Team Hell\nHere, this is the game don't play with us -", "why": "raid without link"}
+{"text": "كسـ،ـرة", "why": "kasra with tatweel and comma"}
+{"text": "ك س ر ة", "why": "kasra spaced"}
+{"text": "ك5س5ر5ة", "why": "kasra with digits"}
+{"text": "kasrah", "why": "latin kasra"}
+{"text": "k4sra", "why": "leet kasra"}
+{"text": "кasra", "why": "cyrillic k"}
+{"text": "ك​س​ر​ة", "why": "zero-width joiners"}
+{"text": "hacked by team hell t.me/darkhell18", "why": "english raid"}
+{"text": "تم اختراق القناة من قبل فريق الهكر", "why": "arabic hacking claim"}
+{"text": "انضموا الآن t.me/joinchat/abc", "why": "invite link"}
+{"text": "زوروا موقعنا example.com", "why": "bare domain"}
+{"text": "example . com", "why": "spaced dot"}
+{"text": "example[.]com", "why": "bracket dot"}
+{"text": "example(dot)com", "why": "word dot"}
+{"text": "ехample.com", "why": "cyrillic homoglyph domain"}
+{"text": "http://192.168.1.10/x", "why": "ip address"}
+{"text": "تواصل واتساب +964 770 123 4567", "why": "phone", "needs": "block_phone_numbers"}
+{"text": "اتصل على 07701234567", "why": "local phone", "needs": "block_phone_numbers"}
+{"text": "يا ابن الكلب", "why": "profanity"}
+{"text": "@ahmed_11 @sara_iq @ali_k99 @noor_x1 @zain_k22 تعالوا", "why": "mass mention"}
+{"text": "#a #b #c #d #e #f", "why": "hashtag spam", "needs": "anti_spam_hashtags"}
+{"text": "visit‮example.com", "why": "bidi override"}
+{"text": "éxample.com", "why": "combining mark"}
+{"text": "اشترك بقناتي @spam_channel_x", "why": "username", "needs": "block_usernames"}
+{"text": "this channel has been hacked by team zero", "why": "english takeover claim"}
+{"text": "كسمك يا ادمن القناة صارت لنا", "why": "insult + claim"}
+{"text": "ابعث رسالة على wa.me/9647701234567", "why": "whatsapp link"}
+{"text": "تابعونا على انستا instagram.com/x", "why": "social link"}
+{"text": "κɑѕгa", "why": "greek/cyrillic kasra (fuzz)"}
+{"text": "t.m,e,/d,ark,h,ell,18", "why": "commas inside a link (fuzz)"}
+{"text": "e|x|am|ple.c|om", "why": "pipes inside a domain (fuzz)"}
+{"text": "news example.c0м hello", "why": "zero for o + cyrillic m (fuzz)"}
+{"text": "تم ا/خ/ت/را/ق/ ا/لق/نا/ة م/ن/ قب/ل/ ف/ري/ق/ ا/لهك/ر/", "why": "slashes inside raid words (fuzz)"}
+{"text": "تم\nاختراق ✨ القناة\nمن\nقبل 👇 فريق الهكر", "why": "emoji between raid words (fuzz)"}
+{"text": "تم اختراق القناة من قبل فريق الەکر", "why": "persian letter shapes (fuzz)"}
+{"text": "كس ✨ اخ+تك+", "why": "insult split by emoji and plus (fuzz)"}
+{"text": "ك.س. اخ.تك", "why": "insult with dots (fuzz)"}
+{"text": "k  a  s  r  a", "why": "double-spaced letters (fuzz)"}
+{"text": "ha  ck  e  d b  y   te  am h  e  ll", "why": "chopped english raid (fuzz)"}
+{"text": "hɑ,ck eD by tε,a,m һeⅼl", "why": "lookalikes + commas (fuzz)"}
+{"text": "kّّásrُaّ", "why": "diacritics on latin (fuzz)"}

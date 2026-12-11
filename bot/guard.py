@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import secrets
 import string
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -22,9 +23,10 @@ from . import detectors as d
 from .config import Config
 from .constants import NO_RIGHTS, OPTIONAL_BOT_RIGHTS, REQUIRED_BOT_RIGHTS
 from .content import extract
-from .engine import Actor, Verdict
+from .engine import RAID_CODES, Actor, Verdict
 from .i18n import t
 from .icons import ic
+from .metrics import metrics
 from .storage import Admin, Store
 
 log = logging.getLogger(__name__)
@@ -43,8 +45,9 @@ class Guard:
         self._titles: dict[int, str] = {}
         self._tasks: set[asyncio.Task] = set()
         self._emergency_lock = asyncio.Lock()
-        self._digest: dict[int, list[str]] = defaultdict(list)
+        self._digest: dict[int, list[tuple[str, object]]] = defaultdict(list)  # recipient -> [(body, buttons)]
         self._digest_task: asyncio.Task | None = None
+        self._digest_waiting = False
         self.unreachable: set[int] = set()
         self._albums: dict[tuple[int, str], dict] = {}  # (chat, media_group_id) -> {"ids", "ts", "condemned"}
         self._unknown_sig_hits: dict[str, deque] = defaultdict(deque)
@@ -59,6 +62,18 @@ class Guard:
         self.pending: dict[int, dict] = {}  # safe-publishing submissions awaiting an owner
         self.health_score: int | None = None  # cached, refreshed by the maintenance loop and /health
         self.data_dir = cfg.db_path.parent
+        self.gate = None  # PriorityGate of outgoing requests (set at startup)
+        self.monitor = None  # live monitor (set at startup)
+        self.feedback: OrderedDict[str, dict] = OrderedDict()  # ref -> what an alert's correct/mistake buttons act on
+
+    def new_ref(self, info: dict) -> str:
+        ref = secrets.token_hex(4)
+        info["ts"] = time.time()
+        self.feedback[ref] = info
+        while len(self.feedback) > 3000 or (self.feedback and time.time() - next(iter(self.feedback.values()))["ts"]
+                                             > 3 * 86400):
+            self.feedback.popitem(last=False)
+        return ref
 
     # ------------------------------------------------------------------ roles
     @property
@@ -107,10 +122,19 @@ class Guard:
             log.error("Background task failed", exc_info=task.exception())
 
     async def drain(self) -> None:
-        while self._tasks:
+        loop = asyncio.get_running_loop()
+        while True:
+            # forget finished tasks (and any left over from a closed loop) so this never spins
+            self._tasks = {t for t in self._tasks if not t.done() and t.get_loop() is loop}
+            if not self._tasks:
+                break
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
-        if self._digest_task and not self._digest_task.done():
-            self._digest_task.cancel()
+        task = self._digest_task
+        if task and not task.done():
+            if self._digest_waiting:
+                task.cancel()  # still waiting: send now instead
+            else:
+                await asyncio.gather(task, return_exceptions=True)  # mid-send: never cut it off
         await self._flush_digest()
 
     # --------------------------------------------------------------- identity
@@ -317,9 +341,10 @@ class Guard:
     # ------------------------------------------------------------- enforcement
     async def enforce(self, m: Message, actor: Actor, v: Verdict) -> None:
         chat_id = m.chat.id
-        if self.store.settings["flags"]["dry_run"]:
-            # Test mode: report what WOULD happen, touch nothing.
-            self.store.bump("dry_run")
+        if self.store.settings["flags"]["dry_run"] or v.observe:
+            # Test mode / observed rule: report what WOULD happen, touch nothing.
+            self.store.bump("observed" if v.observe else "dry_run")
+            metrics.bump("observed" if v.observe else "dry_run")
             self.spawn(self._report_dry_run(m, actor, v))
             return
         ids = [m.message_id, *v.burst]
@@ -327,6 +352,7 @@ class Guard:
         if album is not None:  # one bad item condemns the whole album, including items still arriving
             album["condemned"] = True
             ids += [i for i in album["ids"] if i not in ids]
+        t0 = time.perf_counter()
         try:
             if len(ids) == 1:
                 await self.bot.delete_message(chat_id, ids[0])
@@ -334,15 +360,21 @@ class Guard:
                 for i in range(0, len(ids), 100):
                     await self.bot.delete_messages(chat_id, ids[i:i + 100])
             deleted = True
+            metrics.add("delete_ms", (time.perf_counter() - t0) * 1000)
+            metrics.bump("delete_ok")
         except TelegramAPIError as e:
             log.warning("Delete failed in %s: %s", chat_id, e)
             deleted = False
+            metrics.bump("delete_failed")
+            metrics.last_errors.append((time.time(), chat_id, str(e)[:200]))
         self.spawn(self._after(m, actor, v, deleted))
 
     async def _report_dry_run(self, m: Message, actor: Actor, v: Verdict) -> None:
         content = extract(m).text or f"[{_kind(m)}]"
-        self.store.log_violation(actor.user_id, actor.name or "unsigned", v.label("en"), content, "DRY RUN", m.chat.id)
-        await self.alert(v, actor.name or None, actor.user_id, [("act.dry_run", {})], [], content, None, m.chat.id)
+        self.store.log_violation(actor.user_id, actor.name or "unsigned", v.label("en"), content,
+                                 "OBSERVE" if v.observe else "DRY RUN", m.chat.id)
+        await self.alert(v, actor.name or None, actor.user_id, [("act.observed" if v.observe else "act.dry_run", {})],
+                         [], content, None, m.chat.id, ref=v.ref or self.new_ref({"code": v.code}))
 
     async def delete_silently(self, m: Message, stat: str | None = "service") -> None:
         """Delete without alerts or punishment (service messages, rest of a bad album)."""
@@ -359,13 +391,17 @@ class Guard:
         st.bump("deleted")
         if v.stat != "deleted":
             st.bump(v.stat)
+        metrics.hits[v.code] += 1
         content = extract(m).text or f"[{_kind(m)}]"
         acts: list[tuple[str, dict]] = [("act.deleted" if deleted else "act.delete_failed", {})]
         extra: list[str] = []  # raw telegram errors
         headline: tuple[str, dict] | None = None
 
-        # 1) Punish an identified admin.
-        if actor.kind == "admin":
+        # 1) Punish an identified admin (not for a borderline media check:
+        #    a false alarm must never cost an innocent admin their rights).
+        if v.soft:
+            pass
+        elif actor.kind == "admin":
             a = st.admins.get(actor.user_id)
             mode = s["punishment_mode"]
             if a and mode == "delete_restrict":
@@ -398,7 +434,8 @@ class Guard:
         if v.critical and not s["emergency_mode"]:
             results = await self.set_emergency(True, 0, f"Raid post ({v.code}) in {chat_id}")
             acts.append(("act.em_on", {"n": len(results)}))
-            headline = ("alert.raid", {"c": html.escape(await self.title(chat_id))})
+            headline = ("alert.nsfw" if v.code == "v.nsfw" else "alert.raid",
+                        {"c": html.escape(await self.title(chat_id))})
 
         # 3) Zero tolerance while emergency mode is on: re-sweep admins.
         if s["emergency_mode"]:
@@ -408,7 +445,7 @@ class Guard:
                 acts.append(("act.sweep", {"n": len(leftovers)}))
 
         # 4) Auto-trigger emergency after N violations in ONE channel.
-        elif s["emergency_trigger_count"] > 0:
+        elif s["emergency_trigger_count"] > 0 and not v.soft:
             counters = dict(s["emergency_counters"])
             n = counters[str(chat_id)] = counters.get(str(chat_id), 0) + 1
             st.set("emergency_counters", counters)
@@ -420,9 +457,25 @@ class Guard:
         author_key = actor.name or None
         st.log_violation(actor.user_id, actor.name or "unsigned", v.label("en"), content,
                          "; ".join(t("en", k, **kw) for k, kw in acts) + (f" | {extra}" if extra else ""), chat_id)
-        await self.alert(v, author_key, actor.user_id, acts, extra, content, headline, chat_id)
+        ref = v.ref or self.new_ref({"code": v.code})
+        if deleted and v.code in RAID_CODES and st.settings["flags"]["anti_similar"]:
+            self.spawn(self._learn(m, ref))  # remember the raid: text + every picture/video in it
+        await self.alert(v, author_key, actor.user_id, acts, extra, content, headline, chat_id, ref=ref)
+
+    async def _learn(self, m: Message, ref: str) -> None:
+        from . import scanner
+
+        learned = await scanner.learn_raid(self, m, 0)
+        if ref in self.feedback:
+            self.feedback[ref]["learned"] = learned
 
     # ------------------------------------------------------------------ alerts
+    def feedback_kb(self, lang: str, ref: str):
+        from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+        b = InlineKeyboardBuilder()
+        b.row(ic.button(t(lang, "fb.good"), f"fb:{ref}:1", "ok"), ic.button(t(lang, "fb.bad"), f"fb:{ref}:0", "fail"))
+        return b.as_markup()
     def render_alert(self, lang: str, rich: bool, v: Verdict, author: str | None, user_id: int | None,
                      acts: list, extra: list[str], content: str, channel: str) -> str:
         fields = {
@@ -441,7 +494,9 @@ class Guard:
         return f"{ic('emergency', rich)} <b>{t(lang, 'alert.title')}</b>\n\n{body}"
 
     async def alert(self, v: Verdict, author: str | None, user_id: int | None, acts: list, extra: list[str],
-                    content: str, headline: tuple[str, dict] | None, source_chat_id: int) -> None:
+                    content: str, headline: tuple[str, dict] | None, source_chat_id: int, ref: str = "") -> None:
+        """Owners get correct/mistake buttons on every alert sent on its own
+        (NSFW alerts are never folded into a digest, so they always have them)."""
         s = self.store.settings
         channel = await self.title(source_chat_id)
         recipients = self.owner_ids | {a.user_id for a in self.store.admins.values() if not a.restricted}
@@ -452,35 +507,41 @@ class Guard:
         if s["alert_mode"] == "critical" and not headline:
             return
         sends = []
+        instant = v.code == "v.nsfw"
         for r in recipients:
             private = r > 0
             lang = self.lang(r) if private else "ar"
             body = self.render_alert(lang, private, v, author, user_id, acts, extra, content, channel)
+            kb = self.feedback_kb(lang, ref) if ref and self.is_owner(r) else None
             if headline:
                 key, kw = headline
                 body = f"{ic('warn', private)} <b>{t(lang, 'alert.high')}</b>\n{t(lang, key, **kw)}\n\n{body}"
-                sends.append(self._send(r, body))  # high priority is never delayed
-            elif s["alert_mode"] == "digest":
-                self._digest[r].append(body)
+                sends.append(self._send(r, body, kb))  # high priority is never delayed
+            elif s["alert_mode"] == "digest" and not instant:
+                self._digest[r].append((body, kb))
             else:
-                sends.append(self._send(r, body))
+                sends.append(self._send(r, body, kb))
         if self._digest and (self._digest_task is None or self._digest_task.done()):
             self._digest_task = asyncio.create_task(self._digest_later())
         await asyncio.gather(*sends)
 
     async def _digest_later(self) -> None:
-        await asyncio.sleep(self.store.settings["alert_digest_seconds"])
+        self._digest_waiting = True
+        try:
+            await asyncio.sleep(self.store.settings["alert_digest_seconds"])
+        finally:
+            self._digest_waiting = False
         await self._flush_digest()
 
     async def _flush_digest(self) -> None:
         pending, self._digest = self._digest, defaultdict(list)
         sends = []
-        for r, bodies in pending.items():
-            if len(bodies) == 1:
-                sends.append(self._send(r, bodies[0]))
+        for r, items in pending.items():
+            if len(items) == 1:  # a lone alert keeps its correct/mistake buttons
+                sends.append(self._send(r, *items[0]))
                 continue
             lang = self.lang(r) if r > 0 else "ar"
-            text = t(lang, "alert.digest", n=len(bodies)) + "\n\n" + "\n\n— — —\n\n".join(bodies)
+            text = t(lang, "alert.digest", n=len(items)) + "\n\n" + "\n\n— — —\n\n".join(b for b, _ in items)
             for chunk in _chunks(text, 4000):
                 sends.append(self._send(r, chunk))
         await asyncio.gather(*sends)

@@ -2,3 +2,8 @@ aiogram==3.34.0
 uvloop==0.22.1; sys_platform != "win32"
 pytesseract==0.3.13
 pillow==13.0.0
+# Porn / nudity filter (CPU, offline): NudeNet ships its detector model.
+nudenet==3.4.2
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5

@@ -146,6 +146,64 @@ async def test_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
                    else f"{ic('ok')} {t(lang, 'test.clean')}")
 
 
+@router.message(Command("scan"))
+async def scan_cmd(m: Message, guard: Guard) -> None:
+    """Porn-filter test: full scores for a picture/video, nothing is deleted.
+    Send media with the caption /scan, or reply /scan to media."""
+    if await _need_owner(m, guard, channel=False):
+        return
+    from .. import nsfw, scanner
+
+    lang = L(m, guard)
+    if not nsfw.engine.available():
+        await m.answer(f"{ic('warn')} {t(lang, 'scan.unavailable')}")
+        return
+    target = m if scanner.has_visual(m) else m.reply_to_message
+    if target is None or not scanner.has_visual(target):
+        await m.answer(f"{ic('info')} {t(lang, 'scan.usage')}")
+        return
+    results = await scanner.explain(guard, target)
+    if not results:
+        await m.answer(f"{ic('info')} {t(lang, 'scan.none')}")
+        return
+    level = guard.store.settings["nsfw_level"]
+    lines = [f"{ic('nsfw')} " + t(lang, "scan.title", lv=t(lang, f"nl.{level}").split(":")[0]), panel.LINE]
+
+    def verdict(score, lv: str) -> str:
+        return t(lang, "scan.delete") if score.at(lv) >= nsfw.LEVELS[lv] else t(lang, "scan.keep")
+
+    for tg, score, ms, text in results:
+        risk = score.at(level)
+        mark = "fail" if risk >= nsfw.LEVELS[level] else "ok"
+        part = score.part.replace("_EXPOSED", "").replace("_", " ").lower() or "-"
+        lines += [
+            f"{ic(mark)} " + t(lang, "scan.item", k=t(lang, f"kind.{tg.kind}"), r=round(risk * 100),
+                                d=verdict(score, level)),
+            "   " + t(lang, "scan.parts", p=part, s=round(score.part_score * 100), x=round(score.porn * 100),
+                       y=round(score.sexy * 100)),
+            "   " + t(lang, "scan.levels", a=verdict(score, "strict"), b=verdict(score, "balanced"),
+                       c=verdict(score, "relaxed")),
+            f"   {ic.plain('clock')} {ms:.0f}ms" + (f" · {score.frames}f" if score.frames > 1 else ""),
+        ]
+        if text:
+            lines.append("   " + t(lang, "scan.text", x=html.escape(" ".join(text.split())[:200])))
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("status"))
+async def status_cmd(m: Message, guard: Guard) -> None:
+    if not await _need_owner(m, guard, channel=False):
+        text, kb = panel.section(guard, "status", L(m, guard))
+        await m.answer(text, reply_markup=kb)
+
+
+@router.message(Command("perf"))
+async def perf_cmd(m: Message, guard: Guard) -> None:
+    if not await _need_owner(m, guard, channel=False):
+        text, kb = panel.section(guard, "perf", L(m, guard))
+        await m.answer(text, reply_markup=kb)
+
+
 @router.message(Command("health", "setup"))
 async def health_cmd(m: Message, guard: Guard) -> None:
     if await _need_owner(m, guard, channel=False):
@@ -166,13 +224,12 @@ async def learn_cmd(m: Message, guard: Guard) -> None:
     if src is None:
         await m.answer(f"{ic('info')} {t(lang, 'samples.usage')}")
         return
-    from ..content import extract
+    from .. import scanner
 
-    text = extract(src).text
-    before = len(guard.store.samples)
-    if guard.store.add_sample(text, m.from_user.id) and len(guard.store.samples) > before:
-        guard.store.audit(m.from_user.id, "sample_added", None, True, text[:120])
-        await m.answer(f"{ic('ok')} {t(lang, 'samples.added', n=len(guard.store.samples))}")
+    learned = await scanner.learn_raid(guard, src, m.from_user.id)
+    if learned["sample"] or learned["media"]:
+        await m.answer(f"{ic('ok')} " + t(lang, "samples.learned", n=len(guard.store.samples),
+                                           k=len(learned["media"])))
     else:
         await m.answer(f"{ic('warn')} {t(lang, 'samples.exists')}")
 

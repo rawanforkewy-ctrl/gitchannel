@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import html
 import logging
+import time
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatMemberUpdated, Message
 
-from .. import sentinel
+from .. import scanner, sentinel
 from ..content import text_fingerprint
 from ..constants import REQUIRED_BOT_RIGHTS
 from ..engine import evaluate, evaluate_edit, is_service, media_signature
 from ..guard import Guard
 from ..i18n import t
 from ..icons import ic
+from ..metrics import metrics
 
 log = logging.getLogger(__name__)
 router = Router(name="channel")
@@ -35,18 +37,24 @@ async def on_post(m: Message, guard: Guard) -> None:
     if guard.note_signature(m):
         title = html.escape(await guard.title(m.chat.id))
         guard.spawn(guard.notify_owners(lambda lg: f"{ic('warn')} " + t(lg, "watch.unsigned", c=title)))
+    t0 = time.perf_counter()
+    metrics.add("lag_s", max(0.0, time.time() - m.date.timestamp()))
     actor = await guard.resolve(m)
+    t1 = time.perf_counter()
     verdict = evaluate(m, actor, guard.store, guard.rates)
+    metrics.add("eval_us", (time.perf_counter() - t1) * 1e6)
     if verdict:
         await guard.enforce(m, actor, verdict)
-        return
+        if not verdict.observe:
+            metrics.add("react_ms", (time.perf_counter() - t0) * 1000)
+            return
     guard.track_album(m)
     guard.store.remember_post(m.chat.id, m.message_id, text_fingerprint(m), media_signature(m))
     flags = guard.store.settings["flags"]
     if flags["archive_posts"]:
         guard.spawn(sentinel.archive_post(guard, m))
-    if flags["ocr_images"] and m.photo:
-        guard.spawn(sentinel.ocr_check(guard, m, actor))
+    if scanner.has_visual(m):  # porn check (+ OCR) in the background, off the hot path
+        guard.spawn(scanner.scan_post(guard, m, actor))
 
 
 @router.edited_channel_post()
@@ -63,11 +71,17 @@ async def on_edit(m: Message, guard: Guard) -> None:
             # Telegram, only bots can (comments/reactions bots), so ignore them.
             probe = m.model_copy(update={"reply_markup": None})
         verdict = evaluate(probe, actor, guard.store, None)
-    if verdict:
+    if verdict and not verdict.observe:
         guard.store.forget_post(m.chat.id, m.message_id)
         await guard.enforce(m, actor, verdict)
         return
-    guard.store.remember_post(m.chat.id, m.message_id, text_fingerprint(m), media_signature(m))
+    if verdict:
+        await guard.enforce(m, actor, verdict)  # observe mode: report only
+    old = guard.store.post_record(m.chat.id, m.message_id)
+    new_media = media_signature(m)
+    guard.store.remember_post(m.chat.id, m.message_id, text_fingerprint(m), new_media)
+    if new_media and (old is None or old[1] != new_media) and scanner.has_visual(m):
+        guard.spawn(scanner.scan_post(guard, m, actor))  # the picture itself was swapped: check the new one
 
 
 @router.chat_member(F.chat.type == "channel")

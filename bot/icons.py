@@ -62,6 +62,11 @@ ICONS: dict[str, tuple[str, str]] = {
     "star": ("⭐", "✦"),
     "link": ("🔗", "⌁"),
     "info": ("ℹ️", "ⓘ"),
+    "nsfw": ("🔞", "⑱"),
+    "eye": ("👁", "◎"),
+    "perf": ("⚡", "ϟ"),
+    "restore": ("♻️", "↺"),
+    "refresh": ("🔄", "⟳"),
 }
 
 _TG_EMOJI = re.compile(r'<tg-emoji emoji-id="\d+">(.*?)</tg-emoji>')

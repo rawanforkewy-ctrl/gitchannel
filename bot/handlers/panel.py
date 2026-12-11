@@ -21,13 +21,14 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .. import health, sentinel
-from ..constants import (ALERT_MODES, ALL_FLAGS, ENGLISH_MODES, EXTRA_FLAGS, IMAGE_MODES, PROTECTION_FLAGS,
-                         PUNISHMENT_MODES, RULE_GROUPS, SENSITIVE_FLAGS, TELEGRAM_RIGHTS, UNKNOWN_SIG_POLICIES,
-                         WATCH_FLAGS)
+from .. import health, nsfw, scanner, sentinel
+from ..constants import (ALERT_MODES, ALL_FLAGS, ENGLISH_MODES, EXTRA_FLAGS, IMAGE_MODES, NSFW_FLAGS, NSFW_LEVELS,
+                         PROTECTION_FLAGS, PUNISHMENT_MODES, RULE_GROUPS, SENSITIVE_FLAGS, TELEGRAM_RIGHTS,
+                         UNKNOWN_SIG_POLICIES, WATCH_FLAGS)
 from ..guard import Guard
 from ..i18n import t
 from ..icons import ic
+from ..metrics import metrics
 from ..storage import Admin
 
 router = Router(name="panel")
@@ -56,6 +57,18 @@ def _tick(on: bool) -> str:
     return "on" if on else "off"
 
 
+_STATE_ICON = {"on": "on", "observe": "eye", "off": "off"}
+
+
+def _rule(st, flag: str) -> str:
+    """Icon of a protection rule: deletes / observe only / off."""
+    return _STATE_ICON[st.rule_state(flag)]
+
+
+def _legend(lang: str) -> str:
+    return t(lang, "rules.legend", on=ic("on"), eye=ic("eye"), off=ic("off"))
+
+
 def _radio(options, current: str, prefix: str, lang: str) -> list[list[Btn]]:
     return [[(t(lang, f"{prefix}.{k}"), f"{prefix}:{k}", "radio_on" if k == current else "radio_off")]
             for k in options]
@@ -69,12 +82,15 @@ def _h(icon: str, text: str) -> str:
 # Where "Back" goes from each section.
 PARENT = {"rules": "p:hp", "words": "p:hp", "img": "p:hp", "en": "p:hp", "pun": "p:hp", "samples": "p:hp",
           "em": "p:hs", "watch": "p:hs", "admins": "p:hs", "owners": "p:hs", "channels": "p:hs", "sig": "p:hs",
-          "alerts": "p:hy", "adv": "p:hy", "publish": "p:hy", "hp": "p:main", "hs": "p:main", "hy": "p:main"}
+          "alerts": "p:hy", "adv": "p:hy", "publish": "p:hy", "hp": "p:main", "hs": "p:main", "hy": "p:main",
+          "nsfw": "p:hp", "perf": "p:hy", "status": "p:hy"}
 LINE = "━━━━━━━━━━━━━━"
 
 
-def _active_rules(f: dict) -> int:
-    return sum(1 for x in PROTECTION_FLAGS if f[x])
+def _active_rules(f: dict, observe: list | None = None) -> int:
+    """Rules that actually delete (observe-only rules do not count)."""
+    obs = set(observe or ())
+    return sum(1 for x in PROTECTION_FLAGS if f[x] and x not in obs)
 
 
 def main_view(guard: Guard, lang: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -88,12 +104,15 @@ def main_view(guard: Guard, lang: str) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         f"{ic('shield')} {t(lang, 'dash.title')}", LINE,
         f"{ic('channels')} {t(lang, 'dash.channels')}: <b>{ch}</b>",
-        f"{ic('rules')} {t(lang, 'dash.rules')}: <b>{_active_rules(f)}/{len(PROTECTION_FLAGS)}</b>",
+        f"{ic('rules')} {t(lang, 'dash.rules')}: <b>{_active_rules(f, s['observe'])}/{len(PROTECTION_FLAGS)}</b>",
         f"{ic('emergency' if s['emergency_mode'] else 'shield')} {t(lang, 'dash.emergency')}: <b>{em}</b>",
         f"{ic('ok')} {t(lang, 'dash.health')}: <b>{hs}</b>",
     ]
     if f["dry_run"]:
         lines.append(f"{ic('warn')} {t(lang, 'dash.dry')}")
+    observed = [k for k in s["observe"] if f.get(k)]
+    if observed:
+        lines.append(f"{ic('eye')} {t(lang, 'dash.observe', n=len(observed))}")
     lines.append(LINE)
     rows = [
         [(t(lang, "hub.protection"), "p:hp", "shield"), (t(lang, "hub.security"), "p:hs", "lock"),
@@ -115,7 +134,8 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
     # ---------------------------------------------------------------- hubs
     if name == "hp":
         rows = [
-            [(f"{t(lang, 'btn.rules')}  ({_active_rules(f)}/{len(PROTECTION_FLAGS)})", "p:rules", "rules")],
+            [(f"{t(lang, 'btn.rules')}  ({_active_rules(f, s['observe'])}/{len(PROTECTION_FLAGS)})", "p:rules", "rules")],
+            [(t(lang, "btn.nsfw"), "p:nsfw", "nsfw")],
             [(f"{t(lang, 'btn.words')} ({len(st.words)})", "p:words", "words"),
              (f"{t(lang, 'btn.samples')} ({len(st.samples)})", "p:samples", "quotes")],
             [(t(lang, "btn.images"), "p:img", "images"), (t(lang, "btn.english"), "p:en", "english")],
@@ -137,6 +157,7 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
         rows = [
             [(t(lang, "btn.alerts"), "p:alerts", "alerts"), (t(lang, "btn.advanced"), "p:adv", "advanced")],
             [(t(lang, "btn.publish"), "p:publish", "extras"), (t(lang, "btn.backup"), "bk", "backup")],
+            [(t(lang, "btn.perf"), "p:perf", "perf"), (t(lang, "btn.status"), "p:status", "stats")],
             [(t(lang, "btn.health"), "hl", "ok")],
         ]
         return _h("advanced", t(lang, "hub.system_title")), _kb(rows, lang, back)
@@ -145,15 +166,18 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
     if name == "rules":
         rows = []
         for g, flags in RULE_GROUPS.items():
-            on = sum(1 for x in flags if f[x])
-            rows.append([(f"{t(lang, 'g.' + g)}  ({on}/{len(flags)})", f"g:{g}", GROUP_ICONS[g])])
-        return _h("rules", t(lang, "rules.title")), _kb(rows, lang, back)
+            on = sum(1 for x in flags if st.rule_state(x) == "on")
+            seen = sum(1 for x in flags if st.rule_state(x) == "observe")
+            extra = f" · {ic.plain('eye')}{seen}" if seen else ""
+            rows.append([(f"{t(lang, 'g.' + g)}  ({on}/{len(flags)}{extra})", f"g:{g}", GROUP_ICONS[g])])
+        return _h("rules", t(lang, "rules.title")) + "\n" + _legend(lang), _kb(rows, lang, back)
     if name.startswith("g:"):
         g = name[2:]
         flags = RULE_GROUPS.get(g, ())
-        rows = [[(t(lang, f"f.{x}"), f"f:{x}", _tick(f[x]))] for x in flags]
+        rows = [[(t(lang, f"f.{x}"), f"f:{x}", _rule(st, x))] for x in flags]
         rows.append([(t(lang, "btn.all_on"), f"ga:{g}:1", "on"), (t(lang, "btn.all_off"), f"ga:{g}:0", "off")])
-        return _h(GROUP_ICONS.get(g, "rules"), t(lang, "group.title", g=t(lang, "g." + g))), _kb(rows, lang, "p:rules")
+        title = t(lang, "group.title", g=t(lang, "g." + g)) + "\n" + _legend(lang)
+        return _h(GROUP_ICONS.get(g, "rules"), title), _kb(rows, lang, "p:rules")
     if name == "img":
         return _h("images", t(lang, "img.title")), _kb(_radio(IMAGE_MODES, s["image_mode"], "img", lang), lang, back)
     if name == "en":
@@ -175,11 +199,13 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
         return _h("words", t(lang, "words.title", n=len(st.words))), _kb(rows, lang, back)
     if name == "samples":
         rows = [
-            [(t(lang, "f.anti_similar"), "fs:anti_similar", _tick(f["anti_similar"]))],
+            [(t(lang, "f.anti_similar"), "fs:anti_similar", _rule(st, "anti_similar"))],
             [(t(lang, "samples.threshold", n=int(s["similarity_threshold"] * 100)), "in:similarity_threshold", "behaviour")],
-            [(t(lang, "samples.clear"), "sm:clear", "remove")],
+            [(t(lang, "samples.clear"), "sm:clear", "remove"),
+             (t(lang, "samples.clear_media", n=len(st.media_raid)), "nm:raid", "remove")],
         ]
-        return _h("quotes", t(lang, "samples.title", n=len(st.samples))), _kb(rows, lang, back)
+        title = t(lang, "samples.title", n=len(st.samples)) + "\n" + t(lang, "samples.media", n=len(st.media_raid))
+        return _h("quotes", title), _kb(rows, lang, back)
 
     # ---------------------------------------------------------------- security
     if name == "em":
@@ -242,12 +268,101 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
             [(t(lang, "f.archive_posts"), "f:archive_posts", _tick(f["archive_posts"])),
              (t(lang, "adv.archive", v=s["archive_chat_id"] or off), "in:archive_chat_id", "backup")],
             [(ocr_label, "f:ocr_images" if sentinel.ocr_available() else "noop", _tick(f["ocr_images"]))],
+            [(t(lang, "f.live_monitor"), "f:live_monitor", _tick(f["live_monitor"]))],
             [(t(lang, "adv.emoji", v=ic.pack or off), "in:emoji_set", "star")],
         ]
         return _h("advanced", t(lang, "adv.title")), _kb(rows, lang, back)
     if name == "publish":
         return _h("extras", t(lang, "pub.title", n=len(guard.pending))), _kb([], lang, back)
+    if name == "nsfw":
+        return nsfw_view(guard, lang)
+    if name == "status":
+        from ..monitor import Monitor
+
+        mon = guard.monitor or Monitor(guard)
+        rows = [[(t(lang, "btn.refresh"), "p:status", "refresh")]]
+        return mon.render(lang), _kb(rows, lang, back)
+    if name == "perf":
+        rows = [[(t(lang, "btn.refresh"), "p:perf", "refresh"), (t(lang, "perf.reset"), "perf:reset", "remove")]]
+        return perf_text(guard, lang), _kb(rows, lang, back)
     return main_view(guard, lang)
+
+
+def nsfw_view(guard: Guard, lang: str) -> tuple[str, InlineKeyboardMarkup]:
+    st, s = guard.store, guard.store.settings
+    f = s["flags"]
+    if not nsfw.engine.available():
+        status = t(lang, "nsfw.missing")
+    else:
+        status = t(lang, "nsfw.ready", m=t(lang, f"nsfw.models{nsfw.models_present()}"))
+    lines = [
+        _h("nsfw", t(lang, "nsfw.title")) + "\n" + _legend(lang), LINE, status,
+        t(lang, "nsfw.counts", s=st.stats.get("nsfw_scanned", 0), d=st.stats.get("nsfw", 0)),
+        t(lang, "nsfw.marks", b=len(st.media_bad), o=len(st.media_ok)), LINE,
+        f"<i>{t(lang, 'nsfw.covers')}</i>", "", f"{ic('info')} {t(lang, 'nsfw.try')}", "",
+        f"<b>{t(lang, 'nsfw.level')}</b>",
+    ]
+    rows = [[(t(lang, "f.block_nsfw"), "f:block_nsfw", _rule(st, "block_nsfw"))]]
+    rows += _radio(NSFW_LEVELS, s["nsfw_level"], "nl", lang)
+    rows += [
+        [(t(lang, "f.nsfw_video"), "f:nsfw_video", _tick(f["nsfw_video"]))],
+        [(t(lang, "f.nsfw_emergency"), "f:nsfw_emergency", _tick(f["nsfw_emergency"]))],
+        [(t(lang, "nsfw.clear_bad", n=len(st.media_bad)), "nm:bad", "remove"),
+         (t(lang, "nsfw.clear_ok", n=len(st.media_ok)), "nm:ok", "remove")],
+    ]
+    return "\n".join(lines), _kb(rows, lang, PARENT["nsfw"])
+
+
+def _ms(v: float) -> str:
+    if v < 1:
+        return f"{v * 1000:.0f}µs"
+    return f"{v:.0f}ms" if v < 1000 else f"{v / 1000:.1f}s"
+
+
+def _span(seconds: float, lang: str) -> str:
+    h, m = int(seconds // 3600), int(seconds % 3600 // 60)
+    d, h = divmod(h, 24)
+    unit = ("ي", "س", "د") if lang == "ar" else ("d", "h", "m")
+    return (f"{d}{unit[0]} " if d else "") + f"{h}{unit[1]} {m}{unit[2]}"
+
+
+def perf_text(guard: Guard, lang: str) -> str:
+    out = [_h("perf", t(lang, "perf.title")), t(lang, "perf.uptime", v=_span(time.time() - metrics.started, lang)), LINE]
+    rows = []
+    if ev := metrics.summary("eval_us"):
+        rows.append(t(lang, "perf.eval", m=_ms(ev[1] / 1000), p=_ms(ev[2] / 1000)))
+    if rc := metrics.summary("react_ms"):
+        rows.append(t(lang, "perf.react", m=_ms(rc[1]), p=_ms(rc[2])))
+    if dl := metrics.summary("delete_ms"):
+        rows.append(t(lang, "perf.delete", m=_ms(dl[1]), p=_ms(dl[2])))
+    if lag := metrics.summary("lag_s"):
+        rows.append(t(lang, "perf.lag", m=f"{lag[1]:.1f}s"))
+    if nm := metrics.summary("nsfw_ms"):
+        d = metrics.summary("dl_ms")
+        sc = metrics.summary("scan_ms")
+        rows.append(t(lang, "perf.nsfw", m=_ms(nm[1]), d=_ms(d[1]) if d else "-", s=_ms(sc[1]) if sc else "-"))
+        c = metrics.counts
+        rows.append(t(lang, "perf.counts", n=c["nsfw_images"], c=c["nsfw_cache"], k=c["scan_skipped"]))
+    if oc := metrics.summary("ocr_ms"):
+        rows.append(t(lang, "perf.ocr", m=_ms(oc[1])))
+    out += [f"{ic.plain('perf')} {r}" for r in rows] or [t(lang, "perf.none")]
+    if metrics.counts["observed"]:
+        out.append(f"{ic('eye')} {t(lang, 'perf.observed', n=metrics.counts['observed'])}")
+    out.append(LINE)
+    fb = guard.store.feedback_stats()
+    if fb:
+        ok, bad = sum(r[1] for r in fb), sum(r[2] for r in fb)
+        out.append(t(lang, "perf.acc", ok=ok, bad=bad))
+        for code, good, wrong in fb[:10]:
+            pct = round(100 * good / max(1, good + wrong))
+            out.append(f"  {ic.plain('ok' if pct >= 90 else 'warn')} {html.escape(t(lang, code))}: "
+                       f"{good}/{good + wrong} ({pct}%)")
+    else:
+        out.append(t(lang, "perf.acc_none"))
+    if metrics.hits:
+        out += [LINE, t(lang, "perf.hits")]
+        out += [f"  {ic.plain('remove')} {html.escape(t(lang, code))}: {n}" for code, n in metrics.hits.most_common(6)]
+    return "\n".join(out)
 
 
 def _pairs(pairs: list) -> str:
@@ -430,8 +545,10 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         await _show(cq, section(guard, data, lang))
     elif kind == "ga":
         g, _, val = arg.partition(":")
-        for flag in RULE_GROUPS.get(g, ()):
+        group = RULE_GROUPS.get(g, ())
+        for flag in group:
             s["flags"][flag] = val == "1"
+        s["observe"] = [k for k in s["observe"] if k not in group]
         st.save_settings()
         st.audit(uid, "flags_group", None, None, f"{g}={val}")
         if val == "0" and set(RULE_GROUPS.get(g, ())) & set(SENSITIVE_FLAGS):
@@ -441,13 +558,22 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         if arg == "ocr_images" and not sentinel.ocr_available():
             await cq.answer(t(lang, "adv.ocr_missing"), show_alert=True)
             return
-        new = st.toggle_flag(arg)
-        st.audit(uid, "flag", None, None, f"{arg}={new}")
-        if (arg in SENSITIVE_FLAGS and not new) or (arg == "dry_run" and new):
-            key = "sens.on" if new else "sens.off"
-            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, key, x=t(lg, f"f.{arg}"))))
+        if arg in PROTECTION_FLAGS:  # three states: deletes -> observe only -> off
+            state = st.cycle_rule(arg)
+            st.audit(uid, "rule", None, None, f"{arg}={state}")
+            if arg in SENSITIVE_FLAGS and state != "on":
+                key = "sens.observe" if state == "observe" else "sens.off"
+                guard.spawn(guard.notify_change(uid, lambda lg: t(lg, key, x=t(lg, f"f.{arg}"))))
+        else:
+            new = st.toggle_flag(arg)
+            st.audit(uid, "flag", None, None, f"{arg}={new}")
+            if (arg in SENSITIVE_FLAGS and not new) or (arg == "dry_run" and new):
+                key = "sens.on" if new else "sens.off"
+                guard.spawn(guard.notify_change(uid, lambda lg: t(lg, key, x=t(lg, f"f.{arg}"))))
         if kind == "fs":
             target = "samples"
+        elif arg in NSFW_FLAGS:
+            target = "nsfw"
         elif arg in WATCH_FLAGS:
             target = "watch"
         elif arg in EXTRA_FLAGS:
@@ -455,6 +581,24 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         else:
             target = "g:" + next(g for g, flags in RULE_GROUPS.items() if arg in flags)
         await _show(cq, section(guard, target, lang))
+    elif kind == "nl" and arg in NSFW_LEVELS:
+        before = s["nsfw_level"]
+        st.set("nsfw_level", arg)
+        st.audit(uid, "nsfw_level", None, None, arg)
+        weaker = before in NSFW_LEVELS and NSFW_LEVELS.index(arg) > NSFW_LEVELS.index(before)  # towards "relaxed"
+        if weaker:
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.nsfw_level", x=t(lg, f"nl.{arg}"))))
+        await _show(cq, section(guard, "nsfw", lang))
+    elif kind == "nm" and arg in ("bad", "ok", "raid"):
+        n = st.clear_media_marks({"bad": 1, "ok": 0, "raid": 2}[arg])
+        st.audit(uid, "nsfw_marks_clear", None, True, f"{arg}:{n}")
+        await _show(cq, section(guard, "samples" if arg == "raid" else "nsfw", lang))
+    elif data == "perf:reset":
+        metrics.reset()
+        await _show(cq, section(guard, "perf", lang))
+    elif kind == "fb":
+        await on_feedback(cq, guard, arg, lang)
+        return
     elif kind == "sig" and arg in UNKNOWN_SIG_POLICIES:
         st.set("unknown_signature_policy", arg)
         st.audit(uid, "unknown_signature_policy", None, None, arg)
@@ -599,6 +743,53 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         await cq.message.answer(ic("extras") + " " + t(lang, "prompt." + arg.split(":")[0]) + "\n\n" +
                                 t(lang, "cancel_hint"))
     await cq.answer()
+
+
+async def on_feedback(cq: CallbackQuery, guard: Guard, arg: str, lang: str) -> None:
+    """Correct / Mistake under an alert, and Repost after a mistake."""
+    ref, _, act = arg.rpartition(":")
+    info = guard.feedback.get(ref)
+    if info is None:
+        await cq.answer(t(lang, "fb.expired"), show_alert=True)
+        await cq.message.edit_reply_markup(reply_markup=None)
+        return
+    st, uid = guard.store, cq.from_user.id
+    if act in ("1", "0"):
+        if info.get("judged"):
+            await cq.answer(t(lang, "fb.done"))
+            return
+        good = act == "1"
+        info["judged"] = True
+        st.add_feedback(info["code"], good, uid)
+        media = info["code"] == "v.nsfw" and info.get("fuid")
+        if media:
+            st.mark_media(info["fuid"], info.get("hash"), good, uid)
+            scanner._cache.pop(info["fuid"], None)
+        unlearned = not good and info.get("learned")
+        if unlearned:  # a false raid alarm: forget its text and pictures
+            scanner.unlearn_raid(guard, info["learned"])
+            info["learned"] = None
+        markup = None
+        if not good and info.get("restore") and not info.get("restored"):
+            b = InlineKeyboardBuilder()
+            b.row(ic.button(t(lang, "fb.restore"), f"fb:{ref}:r", "restore"))
+            markup = b.as_markup()
+        await cq.message.edit_reply_markup(reply_markup=markup)
+        key = "fb.saved_good" if good else ("fb.saved_bad_media" if media else
+                                            "fb.saved_bad_raid" if unlearned else "fb.saved_bad")
+        await cq.answer(t(lang, key))
+    elif act == "r" and info.get("restore") and not info.get("restored"):
+        try:
+            await scanner.restore(guard, info["chat"], info["restore"])
+        except TelegramBadRequest as e:
+            await cq.answer(t(lang, "refused", r=e.message)[:200], show_alert=True)
+            return
+        info["restored"] = True
+        st.audit(uid, "repost_false_positive", info["chat"], True, info["code"])
+        await cq.message.edit_reply_markup(reply_markup=None)
+        await cq.answer(t(lang, "fb.restored"))
+    else:
+        await cq.answer()
 
 
 # -------------------------------------------------------------- text inputs
