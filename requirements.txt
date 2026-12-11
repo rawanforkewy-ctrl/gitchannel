@@ -1,2 +1,4 @@
 aiogram==3.34.0
 uvloop==0.22.1; sys_platform != "win32"
+pytesseract==0.3.13
+pillow==13.0.0

@@ -15,7 +15,7 @@ from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 
 from .config import Config
 from .guard import Guard
-from .handlers import channel, commands, panel
+from .handlers import channel, commands, panel, publish
 from .storage import Store
 from .access import install_private_access
 from .icons import ic
@@ -24,24 +24,43 @@ from .net import SafeRequests
 log = logging.getLogger("bot")
 
 COMMANDS = {
-    "ar": [("panel", "لوحة التحكم"), ("stats", "الإحصائيات"), ("logs", "السجلات"), ("check", "فحص صلاحيات البوت"),
-           ("test", "فحص نص"), ("emergency", "وضع الطوارئ"), ("backup", "نسخة احتياطية"), ("lang", "English"),
+    "ar": [("panel", "لوحة التحكم"), ("health", "فحص الصحة"), ("post", "نشر آمن عبر البوت"),
+           ("test", "فحص نص قبل نشره"), ("learn", "حفظ عينة كسرة"), ("emergency", "وضع الطوارئ"),
+           ("stats", "الإحصائيات"), ("logs", "السجلات"), ("backup", "نسخة احتياطية"), ("lang", "English"),
            ("help", "المساعدة")],
-    "en": [("panel", "Control panel"), ("stats", "Statistics"), ("logs", "Logs"), ("check", "Check bot rights"),
-           ("test", "Test a text"), ("emergency", "Emergency mode"), ("backup", "Backup"), ("lang", "العربية"),
+    "en": [("panel", "Control panel"), ("health", "Health check"), ("post", "Publish safely via the bot"),
+           ("test", "Test a text"), ("learn", "Save a raid sample"), ("emergency", "Emergency mode"),
+           ("stats", "Statistics"), ("logs", "Logs"), ("backup", "Backup"), ("lang", "العربية"),
            ("help", "Help")],
 }
 
 
+async def _safe(coro, what: str) -> None:
+    try:
+        await coro
+    except Exception:  # noqa: BLE001 - monitoring must never kill the loop
+        log.exception("%s failed", what)
+
+
 async def _maintenance(guard: Guard) -> None:
+    """Every 5 minutes: housekeeping, rights watchdog, identity lock (description /
+    username have no service message), admin renames, daily report, health score."""
+    from . import health, sentinel
+
+    await _safe(guard.validate_channels(), "Channel validation")
+    await _safe(sentinel.watch_names(guard), "Name snapshot")
     while True:
-        await asyncio.sleep(600)
+        try:
+            guard.health_score = await health.score(guard) if guard.channel_ids else None
+        except Exception:  # noqa: BLE001
+            log.exception("Health score failed")
+        await asyncio.sleep(300)
         guard.rates.gc()
         guard.store.prune()
-        try:
-            await guard.watch_rights()
-        except Exception:  # noqa: BLE001 - monitoring must never kill the loop
-            log.exception("Rights watchdog failed")
+        await _safe(guard.watch_rights(), "Rights watchdog")
+        await _safe(sentinel.check_identity(guard), "Identity check")
+        await _safe(sentinel.watch_names(guard), "Rename watch")
+        await _safe(sentinel.daily_report_if_due(guard), "Daily report")
 
 
 async def main() -> None:
@@ -66,7 +85,7 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
     install_private_access(dp)
-    dp.include_routers(channel.router, panel.router, commands.router)
+    dp.include_routers(channel.router, panel.router, publish.router, commands.router)
     updates = dp.resolve_used_update_types()
 
     for lang_code, cmds in (("ar", COMMANDS["ar"]), (None, COMMANDS["en"])):

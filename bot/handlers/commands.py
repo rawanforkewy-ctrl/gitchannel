@@ -70,7 +70,17 @@ async def _rights_warning(guard: Guard) -> str:
 # ----------------------------------------------------------- everyone
 @router.message(CommandStart())
 async def start(m: Message, guard: Guard) -> None:
-    await m.answer(f"{ic('shield')} {t(L(m, guard), 'start')}")
+    """Welcome with one-tap buttons instead of a wall of commands."""
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    lang = L(m, guard)
+    b = InlineKeyboardBuilder()
+    if guard.is_owner(m.from_user.id):
+        b.row(ic.button(t(lang, "btn.panel_open"), "p:main", "shield"), ic.button(t(lang, "btn.health"), "hl", "ok"))
+    else:
+        b.row(ic.button(t(lang, "btn.stats"), "lg:s", "stats"), ic.button(t(lang, "btn.logs"), "lg:v", "logs"))
+    b.row(ic.button(t(lang, "btn.help"), "help", "info"), ic.button(t(lang, "btn.lang"), "lang", "lang"))
+    await m.answer(f"{ic('shield')} {t(lang, 'start')}", reply_markup=b.as_markup())
 
 
 @router.message(Command("help"))
@@ -136,6 +146,66 @@ async def test_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
                    else f"{ic('ok')} {t(lang, 'test.clean')}")
 
 
+@router.message(Command("health", "setup"))
+async def health_cmd(m: Message, guard: Guard) -> None:
+    if await _need_owner(m, guard, channel=False):
+        return
+    from .. import health
+
+    await m.answer(await health.report(guard, L(m, guard)))
+    guard.health_score = await health.score(guard)
+
+
+@router.message(Command("learn"))
+async def learn_cmd(m: Message, guard: Guard) -> None:
+    """Reply to a raid post (sent or forwarded to the bot) to save it as a sample."""
+    if await _need_owner(m, guard, channel=False):
+        return
+    lang = L(m, guard)
+    src = m.reply_to_message
+    if src is None:
+        await m.answer(f"{ic('info')} {t(lang, 'samples.usage')}")
+        return
+    from ..content import extract
+
+    text = extract(src).text
+    before = len(guard.store.samples)
+    if guard.store.add_sample(text, m.from_user.id) and len(guard.store.samples) > before:
+        guard.store.audit(m.from_user.id, "sample_added", None, True, text[:120])
+        await m.answer(f"{ic('ok')} {t(lang, 'samples.added', n=len(guard.store.samples))}")
+    else:
+        await m.answer(f"{ic('warn')} {t(lang, 'samples.exists')}")
+
+
+@router.message(Command("snapshot"))
+async def snapshot_cmd(m: Message, guard: Guard) -> None:
+    if await _need_owner(m, guard):
+        return
+    from .. import sentinel
+
+    n = await sentinel.snapshot_all(guard)
+    guard.store.audit(m.from_user.id, "identity_snapshot", None, True, str(n))
+    await m.answer(f"{ic('ok')} {t(L(m, guard), 'identity.saved', n=n)}")
+
+
+@router.message(Command("repost"))
+async def repost_cmd(m: Message, command: CommandObject, guard: Guard) -> None:
+    if await _need_owner(m, guard):
+        return
+    lang = L(m, guard)
+    n = _uid(command.args)
+    if not n or n <= 0 or not guard.store.settings["archive_chat_id"]:
+        await m.answer(t(lang, "repost.usage"))
+        return
+    from .. import sentinel
+
+    done = 0
+    for c in guard.channel_ids:
+        done += await sentinel.repost(guard, c, min(n, 500))
+    guard.store.audit(m.from_user.id, "repost", None, True, str(done))
+    await m.answer(f"{ic('ok')} {t(lang, 'repost.done', n=done)}")
+
+
 @router.message(Command("emergency"))
 async def emergency_cmd(m: Message, guard: Guard) -> None:
     if await _need_owner(m, guard):
@@ -143,6 +213,8 @@ async def emergency_cmd(m: Message, guard: Guard) -> None:
     on = not guard.store.settings["emergency_mode"]
     results = await guard.set_emergency(on, m.from_user.id, "Manual /emergency")
     await m.answer(panel.emergency_report(on, results, L(m, guard)) + await _rights_warning(guard))
+    if not on:
+        await guard.notify_change(m.from_user.id, lambda lg: t(lg, "sens.em_off"))
 
 
 @router.message(Command("admins"))
@@ -184,6 +256,7 @@ async def restore_cmd(m: Message, guard: Guard, bot: Bot) -> None:
         await m.answer(f"{ic('fail')} {t(lang, 'backup.bad')}")
         return
     guard.store.audit(m.from_user.id, "restore_backup", None, True, f"{a} admins, {w} words, {o} owners")
+    await guard.notify_change(m.from_user.id, lambda lg: t(lg, "sens.restore"))
     await m.answer(f"{ic('ok')} {t(lang, 'backup.restored', a=a, w=w, o=o)}")
 
 
@@ -309,6 +382,7 @@ async def add_owner(m: Message, guard: Guard, uid: int) -> None:
         pass
     guard.store.add_co_owner(uid, name, m.from_user.id)
     guard.store.audit(m.from_user.id, "add_owner", uid, True, name)
+    await guard.notify_change(m.from_user.id, lambda lg: t(lg, "sens.owner_added", x=uid))
     await m.answer(panel.owners_text(guard, lang), reply_markup=panel.owners_kb(guard, lang))
 
 

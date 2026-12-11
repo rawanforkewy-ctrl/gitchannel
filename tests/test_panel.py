@@ -17,7 +17,7 @@ from bot.access import install_private_access
 from bot.config import Config
 from bot.constants import PROTECTION_FLAGS, RULE_GROUPS
 from bot.guard import Guard
-from bot.handlers import channel, commands, panel
+from bot.handlers import channel, commands, panel, publish
 from bot.storage import Admin, Store
 
 OWNER, CO, ADMIN, STRANGER, CH = 1, 2, 55, 77, -100123
@@ -59,7 +59,7 @@ class Recorder:
             return []
         if name == "GetChat":
             from types import SimpleNamespace
-            return SimpleNamespace(title="Chan", full_name="Co")
+            return SimpleNamespace(title="Chan", full_name="Co", description="d", username="chan", photo=None)
         if name == "GetChatMember":
             from aiogram.types import ChatMemberAdministrator
             return ChatMemberAdministrator(
@@ -100,9 +100,9 @@ def env(tmp_path, monkeypatch):
     dp = Dispatcher(storage=MemoryStorage())
     dp["guard"] = guard
     install_private_access(dp)
-    for r in (channel.router, panel.router, commands.router):
+    for r in (channel.router, panel.router, publish.router, commands.router):
         r._parent_router = None  # module-level routers: allow re-attaching per test
-    dp.include_routers(channel.router, panel.router, commands.router)
+    dp.include_routers(channel.router, panel.router, publish.router, commands.router)
     return dp, bot, guard, rec
 
 
@@ -256,3 +256,65 @@ def test_non_primary_restore_cannot_add_owners(env):
     doc = {"file_id": "f", "file_unique_id": "u", "file_size": 100, "file_name": "b.json"}
     feed(dp, bot, msg(CO, "/restore", document=doc))
     assert 4242 not in guard.store.co_owners
+
+
+def test_dashboard_hubs_and_new_sections(env):
+    dp, bot, guard, rec = env
+    data = ["p:main", "p:hp", "p:hs", "p:hy", "p:watch", "p:samples", "p:sig", "p:publish", "p:adv",
+            "sig:alert", "f:watch_renames", "f:watch_renames", "f:dry_run", "f:daily_report", "fs:anti_similar",
+            "fs:anti_similar", "f:lock_identity", "id:save", "hl", "sm:clear", "noop", "f:ocr_images",
+            "f:block_cyrillic", "g:languages", "ga:languages:1", "ga:languages:0", "p:channels"]
+    feed(dp, bot, *(cb(OWNER, d) for d in data))
+    s = guard.store.settings
+    assert s["unknown_signature_policy"] == "alert" and s["flags"]["dry_run"] and s["flags"]["daily_report"]
+    assert s["flags"]["watch_renames"] and s["flags"]["anti_similar"] and s["flags"]["lock_identity"]
+    assert str(CH) in s["identity"] and len(guard.store.samples) == 0
+    texts = rec.texts()
+    assert any("Channel Guard" in x for x in texts)
+    assert any("فحص الصحة" in x or "Health check" in x for x in texts)
+
+
+def test_new_text_inputs(env):
+    dp, bot, guard, rec = env
+    for data, text in [("in:mass_ban_threshold", "4:30"), ("in:similarity_threshold", "70"),
+                       ("in:max_emoji", "5"), ("in:daily_report_hour", "8"), ("in:archive_chat_id", "-100777"),
+                       ("in:archive_chat_id", str(CH))]:
+        feed(dp, bot, cb(OWNER, data), msg(OWNER, text))
+    s = guard.store.settings
+    assert s["mass_ban_threshold"] == [4, 30] and s["similarity_threshold"] == 0.7
+    assert s["max_emoji"] == 5 and s["daily_report_hour"] == 8
+    assert s["archive_chat_id"] == -100777  # the protected channel itself is refused as archive
+
+
+def test_admin_cannot_toggle_dry_run_or_watch(env):
+    dp, bot, guard, rec = env
+    feed(dp, bot, cb(ADMIN, "f:dry_run"), cb(ADMIN, "f:watch_admins"), cb(ADMIN, "id:save"), cb(ADMIN, "sm:clear"))
+    s = guard.store.settings
+    assert not s["flags"]["dry_run"] and s["flags"]["watch_admins"] and len(guard.store.samples) == 1
+
+
+def test_new_commands_render(env):
+    dp, bot, guard, rec = env
+    for c in ["/health", "/setup", "/snapshot", "/repost", "/repost 3", "/learn", "/post", "/help", "/lang",
+              "/help", "/health"]:
+        feed(dp, bot, msg(OWNER, c))
+    assert any("/post" in x for x in rec.texts())
+
+
+def test_safe_publishing_owner_and_admin(env):
+    dp, bot, guard, rec = env
+    reply = {"message_id": 500, "date": int(time.time()), "chat": {"id": OWNER, "type": "private"},
+             "text": "زوروا k.com"}
+    feed(dp, bot, msg(OWNER, "/post", reply_to_message=reply))
+    assert any(n == "CopyMessage" and d["chat_id"] == CH for n, d in rec.sent)  # owner: published at once
+    rec.sent.clear()
+    reply_admin = dict(reply, chat={"id": ADMIN, "type": "private"})
+    feed(dp, bot, msg(ADMIN, "/post", reply_to_message=reply_admin))
+    assert not any(n == "CopyMessage" and d["chat_id"] == CH for n, d in rec.sent)  # admin: waits
+    review = [d for n, d in rec.sent if n == "SendMessage" and "reply_markup" in d and d["chat_id"] == OWNER]
+    assert review and ("ينبّه" in review[0]["text"] or "Note" in review[0]["text"])
+    pid = next(iter(guard.pending))
+    feed(dp, bot, cb(ADMIN, f"pub:ok:{pid}"))  # an admin cannot approve
+    assert pid in guard.pending
+    feed(dp, bot, cb(OWNER, f"pub:ok:{pid}"))
+    assert pid not in guard.pending and any(n == "CopyMessage" and d["chat_id"] == CH for n, d in rec.sent)

@@ -21,8 +21,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ..constants import (ALERT_MODES, ENGLISH_MODES, IMAGE_MODES, PROTECTION_FLAGS, PUNISHMENT_MODES,
-                         RULE_GROUPS, TELEGRAM_RIGHTS)
+from .. import health, sentinel
+from ..constants import (ALERT_MODES, ALL_FLAGS, ENGLISH_MODES, EXTRA_FLAGS, IMAGE_MODES, PROTECTION_FLAGS,
+                         PUNISHMENT_MODES, RULE_GROUPS, SENSITIVE_FLAGS, TELEGRAM_RIGHTS, UNKNOWN_SIG_POLICIES,
+                         WATCH_FLAGS)
 from ..guard import Guard
 from ..i18n import t
 from ..icons import ic
@@ -32,7 +34,8 @@ router = Router(name="panel")
 router.message.filter(F.chat.type == "private")
 
 Btn = tuple  # (text, callback_data, icon | None)
-GROUP_ICONS = {"text": "text", "media": "media", "quotes": "quotes", "extras": "extras", "behaviour": "behaviour"}
+GROUP_ICONS = {"text": "text", "media": "media", "quotes": "quotes", "extras": "extras", "languages": "english",
+               "behaviour": "behaviour"}
 
 
 class Input(StatesGroup):
@@ -63,34 +66,88 @@ def _h(icon: str, text: str) -> str:
 
 
 # ----------------------------------------------------------------- sections
+# Where "Back" goes from each section.
+PARENT = {"rules": "p:hp", "words": "p:hp", "img": "p:hp", "en": "p:hp", "pun": "p:hp", "samples": "p:hp",
+          "em": "p:hs", "watch": "p:hs", "admins": "p:hs", "owners": "p:hs", "channels": "p:hs", "sig": "p:hs",
+          "alerts": "p:hy", "adv": "p:hy", "publish": "p:hy", "hp": "p:main", "hs": "p:main", "hy": "p:main"}
+LINE = "━━━━━━━━━━━━━━"
+
+
+def _active_rules(f: dict) -> int:
+    return sum(1 for x in PROTECTION_FLAGS if f[x])
+
+
 def main_view(guard: Guard, lang: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Dashboard: status at a glance, then three hubs."""
     s = guard.store.settings
-    head = [_h("shield", t(lang, "main.title")), "",
-            f"{ic('channels')} {t(lang, 'main.channels', n=len(guard.channel_ids))}"]
-    if s["emergency_mode"]:
-        head.append(f"{ic('emergency')} {t(lang, 'main.emergency_on')}")
+    f = s["flags"]
+    bad = sum(1 for c in guard.channel_ids if c in guard.unreachable)
+    ch = f"{len(guard.channel_ids)}" + (f" · {t(lang, 'dash.need', n=bad)}" if bad else "")
+    em = t(lang, "dash.on") if s["emergency_mode"] else t(lang, "dash.off")
+    hs = "—" if guard.health_score is None else f"{guard.health_score}/100"
+    lines = [
+        f"{ic('shield')} {t(lang, 'dash.title')}", LINE,
+        f"{ic('channels')} {t(lang, 'dash.channels')}: <b>{ch}</b>",
+        f"{ic('rules')} {t(lang, 'dash.rules')}: <b>{_active_rules(f)}/{len(PROTECTION_FLAGS)}</b>",
+        f"{ic('emergency' if s['emergency_mode'] else 'shield')} {t(lang, 'dash.emergency')}: <b>{em}</b>",
+        f"{ic('ok')} {t(lang, 'dash.health')}: <b>{hs}</b>",
+    ]
+    if f["dry_run"]:
+        lines.append(f"{ic('warn')} {t(lang, 'dash.dry')}")
+    lines.append(LINE)
     rows = [
-        [(t(lang, "btn.rules"), "p:rules", "rules"), (t(lang, "btn.words"), "p:words", "words")],
-        [(t(lang, "btn.images"), "p:img", "images"), (t(lang, "btn.english"), "p:en", "english")],
-        [(t(lang, "btn.punish"), "p:pun", "punish"), (t(lang, "btn.emergency"), "p:em", "emergency")],
-        [(t(lang, "btn.admins"), "p:admins", "admins"), (t(lang, "btn.owners"), "p:owners", "owners")],
-        [(t(lang, "btn.channels"), "p:channels", "channels"), (t(lang, "btn.alerts"), "p:alerts", "alerts")],
-        [(t(lang, "btn.advanced"), "p:adv", "advanced"), (t(lang, "btn.backup"), "bk", "backup")],
+        [(t(lang, "hub.protection"), "p:hp", "shield"), (t(lang, "hub.security"), "p:hs", "lock"),
+         (t(lang, "hub.system"), "p:hy", "advanced")],
+        [(t(lang, "btn.health"), "hl", "ok"),
+         (f"{t(lang, 'btn.quick_em')}: {em}", "p:em", "emergency" if s["emergency_mode"] else "shield")],
         [(t(lang, "btn.stats"), "lg:s", "stats"), (t(lang, "btn.logs"), "lg:v", "logs")],
         [(t(lang, "btn.lang"), "lang", "lang")],
     ]
-    return "\n".join(head), _kb(rows, lang, back=None)
+    return "\n".join(lines), _kb(rows, lang, back=None)
 
 
 def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMarkup]:
     st, s = guard.store, guard.store.settings
     f = s["flags"]
+    back = PARENT.get(name, "p:main")
+    off = t(lang, "off")
+
+    # ---------------------------------------------------------------- hubs
+    if name == "hp":
+        rows = [
+            [(f"{t(lang, 'btn.rules')}  ({_active_rules(f)}/{len(PROTECTION_FLAGS)})", "p:rules", "rules")],
+            [(f"{t(lang, 'btn.words')} ({len(st.words)})", "p:words", "words"),
+             (f"{t(lang, 'btn.samples')} ({len(st.samples)})", "p:samples", "quotes")],
+            [(t(lang, "btn.images"), "p:img", "images"), (t(lang, "btn.english"), "p:en", "english")],
+            [(t(lang, "btn.punish"), "p:pun", "punish")],
+        ]
+        return _h("shield", t(lang, "hub.protection_title")), _kb(rows, lang, back)
+    if name == "hs":
+        em = t(lang, "dash.on") if s["emergency_mode"] else t(lang, "dash.off")
+        rows = [
+            [(f"{t(lang, 'btn.emergency')}: {em}", "p:em", "emergency")],
+            [(t(lang, "btn.watch"), "p:watch", "lock")],
+            [(f"{t(lang, 'btn.admins')} ({len(st.admins)})", "p:admins", "admins"),
+             (f"{t(lang, 'btn.owners')} ({len(guard.owner_ids)})", "p:owners", "owners")],
+            [(f"{t(lang, 'btn.channels')} ({len(guard.channel_ids)})", "p:channels", "channels"),
+             (t(lang, "sig.title"), "p:sig", "user")],
+        ]
+        return _h("lock", t(lang, "hub.security_title")), _kb(rows, lang, back)
+    if name == "hy":
+        rows = [
+            [(t(lang, "btn.alerts"), "p:alerts", "alerts"), (t(lang, "btn.advanced"), "p:adv", "advanced")],
+            [(t(lang, "btn.publish"), "p:publish", "extras"), (t(lang, "btn.backup"), "bk", "backup")],
+            [(t(lang, "btn.health"), "hl", "ok")],
+        ]
+        return _h("advanced", t(lang, "hub.system_title")), _kb(rows, lang, back)
+
+    # -------------------------------------------------------------- protection
     if name == "rules":
         rows = []
         for g, flags in RULE_GROUPS.items():
             on = sum(1 for x in flags if f[x])
             rows.append([(f"{t(lang, 'g.' + g)}  ({on}/{len(flags)})", f"g:{g}", GROUP_ICONS[g])])
-        return _h("rules", t(lang, "rules.title")), _kb(rows, lang)
+        return _h("rules", t(lang, "rules.title")), _kb(rows, lang, back)
     if name.startswith("g:"):
         g = name[2:]
         flags = RULE_GROUPS.get(g, ())
@@ -98,15 +155,33 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
         rows.append([(t(lang, "btn.all_on"), f"ga:{g}:1", "on"), (t(lang, "btn.all_off"), f"ga:{g}:0", "off")])
         return _h(GROUP_ICONS.get(g, "rules"), t(lang, "group.title", g=t(lang, "g." + g))), _kb(rows, lang, "p:rules")
     if name == "img":
-        return _h("images", t(lang, "img.title")), _kb(_radio(IMAGE_MODES, s["image_mode"], "img", lang), lang)
+        return _h("images", t(lang, "img.title")), _kb(_radio(IMAGE_MODES, s["image_mode"], "img", lang), lang, back)
     if name == "en":
         rows = _radio(ENGLISH_MODES, s["english_mode"], "en", lang)
         if s["english_mode"] == "selected_users":
             users = ", ".join(map(str, s["english_users"])) or "-"
             rows.append([(t(lang, "en.allowed", u=users[:40]), "in:english_users", "user")])
-        return _h("english", t(lang, "en.title")), _kb(rows, lang)
+        return _h("english", t(lang, "en.title")), _kb(rows, lang, back)
     if name == "pun":
-        return _h("punish", t(lang, "pun.title")), _kb(_radio(PUNISHMENT_MODES, s["punishment_mode"], "pun", lang), lang)
+        return _h("punish", t(lang, "pun.title")), _kb(
+            _radio(PUNISHMENT_MODES, s["punishment_mode"], "pun", lang), lang, back)
+    if name == "words":
+        rows = [
+            [(t(lang, "words.enabled"), "w:toggle", _tick(s["forbidden_words_enabled"]))],
+            [(t(lang, "words.export"), "w:export", "export"), (t(lang, "words.search"), "in:words_search", "search")],
+            [(t(lang, "words.add"), "in:words_add", "add"), (t(lang, "words.remove"), "in:words_remove", "remove")],
+            [(t(lang, "words.import"), "in:words_import", "import")],
+        ]
+        return _h("words", t(lang, "words.title", n=len(st.words))), _kb(rows, lang, back)
+    if name == "samples":
+        rows = [
+            [(t(lang, "f.anti_similar"), "fs:anti_similar", _tick(f["anti_similar"]))],
+            [(t(lang, "samples.threshold", n=int(s["similarity_threshold"] * 100)), "in:similarity_threshold", "behaviour")],
+            [(t(lang, "samples.clear"), "sm:clear", "remove")],
+        ]
+        return _h("quotes", t(lang, "samples.title", n=len(st.samples))), _kb(rows, lang, back)
+
+    # ---------------------------------------------------------------- security
     if name == "em":
         trig = s["emergency_trigger_count"]
         auto = t(lang, "em.auto_val", t=trig) if trig else t(lang, "em.auto_off")
@@ -115,15 +190,30 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
               "emergency" if s["emergency_mode"] else "shield")],
             [(t(lang, "em.auto", v=auto), "in:emergency_trigger_count", "clock")],
         ]
-        return _h("emergency", t(lang, "em.title")), _kb(rows, lang)
-    if name == "words":
-        rows = [
-            [(t(lang, "words.enabled"), "w:toggle", _tick(s["forbidden_words_enabled"]))],
-            [(t(lang, "words.export"), "w:export", "export"), (t(lang, "words.search"), "in:words_search", "search")],
-            [(t(lang, "words.add"), "in:words_add", "add"), (t(lang, "words.remove"), "in:words_remove", "remove")],
-            [(t(lang, "words.import"), "in:words_import", "import")],
-        ]
-        return _h("words", t(lang, "words.title", n=len(st.words))), _kb(rows, lang)
+        return _h("emergency", t(lang, "em.title")), _kb(rows, lang, back)
+    if name == "watch":
+        saved = [k for k in s["identity"] if int(k) in guard.channel_ids]
+        snap = ", ".join(html.escape(s["identity"][k]["title"] or k) for k in saved) or t(lang, "identity.none")
+        count, window = s["mass_ban_threshold"]
+        rows = [[(t(lang, f"f.{x}"), f"f:{x}", _tick(f[x]))] for x in WATCH_FLAGS]
+        rows.insert(2, [(t(lang, "watch.bans", n=count, s=window), "in:mass_ban_threshold", "behaviour")])
+        rows.append([(t(lang, "watch.save"), "id:save", "backup")])
+        return _h("lock", t(lang, "watch.title", snap=snap)), _kb(rows, lang, back)
+    if name == "sig":
+        rows = [[(t(lang, f"sig.{k}"), f"sig:{k}", "radio_on" if k == s["unknown_signature_policy"] else "radio_off")]
+                for k in UNKNOWN_SIG_POLICIES]
+        return _h("user", f"<b>{t(lang, 'sig.title')}</b>"), _kb(rows, lang, back)
+    if name == "admins":
+        return admins_text(guard, lang), admins_kb(guard, lang)
+    if name == "owners":
+        return owners_text(guard, lang), owners_kb(guard, lang)
+    if name == "channels":
+        rows = [[(t(lang, "channels.remove", c=c), f"c:del:{c}", "remove")] for c in guard.channel_ids]
+        listing = "\n".join(f"{ic('warn' if c in guard.unreachable else 'channels')} <code>{c}</code>"
+                            for c in guard.channel_ids) or t(lang, "channels.none")
+        return _h("channels", t(lang, "channels.title") + "\n\n" + listing), _kb(rows, lang, back)
+
+    # ------------------------------------------------------------------ system
     if name == "alerts":
         rows = _radio(ALERT_MODES, s["alert_mode"], "al", lang)
         rows += [
@@ -132,31 +222,31 @@ def section(guard: Guard, name: str, lang: str) -> tuple[str, InlineKeyboardMark
             [(t(lang, "alerts.chat", v=s["alert_chat_id"] or t(lang, "alerts.private")), "in:alert_chat", "alerts")],
             [(t(lang, "alerts.template"), "in:alert_template", "extras"), (t(lang, "alerts.reset"), "set:reset_tpl", "back")],
         ]
-        return _h("alerts", t(lang, "alerts.title") + "\n" + t(lang, "alerts.mode")), _kb(rows, lang)
+        return _h("alerts", t(lang, "alerts.title") + "\n" + t(lang, "alerts.mode")), _kb(rows, lang, back)
     if name == "adv":
         q = s["quiet_hours"]
-        off = t(lang, "off")
+        ocr_label = t(lang, "f.ocr_images") if sentinel.ocr_available() else t(lang, "adv.ocr_missing")
         rows = [
+            [(t(lang, "f.dry_run"), "f:dry_run", _tick(f["dry_run"]))],
             [(t(lang, "adv.flood", v=_pairs(s["flood_thresholds"]) or off), "in:flood", "behaviour")],
             [(t(lang, "adv.dup", r=s["duplicate_repeat"], w=s["duplicate_window"]), "in:duplicate", "behaviour")],
             [(t(lang, "adv.mentions", n=s["mention_threshold"]), "in:mention_threshold", "user"),
              (t(lang, "adv.hashtags", n=s["hashtag_threshold"]), "in:hashtag_threshold", "text")],
-            [(t(lang, "adv.maxlen", v=s["max_length"] or t(lang, "unlimited")), "in:max_length", "text")],
+            [(t(lang, "adv.maxlen", v=s["max_length"] or t(lang, "unlimited")), "in:max_length", "text"),
+             (t(lang, "adv.emoji_max", v=s["max_emoji"] or t(lang, "unlimited")), "in:max_emoji", "star")],
             [(t(lang, "adv.whitelist", n=len(s["link_whitelist"])), "in:link_whitelist", "link")],
             [(t(lang, "adv.quiet", v=f"{q[0]}-{q[1]}" if q else off), "in:quiet_hours", "clock"),
              (t(lang, "adv.tz", v=f"{s['utc_offset']:+g}"), "in:utc_offset", "clock")],
+            [(t(lang, "f.daily_report"), "f:daily_report", _tick(f["daily_report"])),
+             (t(lang, "adv.report_hour", v=s["daily_report_hour"]), "in:daily_report_hour", "clock")],
+            [(t(lang, "f.archive_posts"), "f:archive_posts", _tick(f["archive_posts"])),
+             (t(lang, "adv.archive", v=s["archive_chat_id"] or off), "in:archive_chat_id", "backup")],
+            [(ocr_label, "f:ocr_images" if sentinel.ocr_available() else "noop", _tick(f["ocr_images"]))],
             [(t(lang, "adv.emoji", v=ic.pack or off), "in:emoji_set", "star")],
         ]
-        return _h("advanced", t(lang, "adv.title")), _kb(rows, lang)
-    if name == "admins":
-        return admins_text(guard, lang), admins_kb(guard, lang)
-    if name == "owners":
-        return owners_text(guard, lang), owners_kb(guard, lang)
-    if name == "channels":
-        rows = [[(t(lang, "channels.remove", c=c), f"c:del:{c}", "remove")] for c in guard.channel_ids]
-        body = t(lang, "channels.title") + "\n\n" + ("\n".join(f"{ic('channels')} <code>{c}</code>"
-                                                            for c in guard.channel_ids) or t(lang, "channels.none"))
-        return _h("channels", body), _kb(rows, lang)
+        return _h("advanced", t(lang, "adv.title")), _kb(rows, lang, back)
+    if name == "publish":
+        return _h("extras", t(lang, "pub.title", n=len(guard.pending))), _kb([], lang, back)
     return main_view(guard, lang)
 
 
@@ -168,10 +258,10 @@ def admins_kb(guard: Guard, lang: str) -> InlineKeyboardMarkup:
     rows = [[(a.name or str(a.user_id), f"a:{a.user_id}", "frozen" if a.restricted else "admins")]
             for a in guard.store.admins.values()]
     rows.append([(t(lang, "admins.promote"), "in:promote", "add"), (t(lang, "admins.by_id"), "in:admin_id", "search")])
-    return _kb(rows, lang)
+    return _kb(rows, lang, "p:hs")
 
 
-def admin_detail_kb(a: Admin, lang: str) -> InlineKeyboardMarkup:
+def admin_detail_kb(a: Admin, lang: str) -> InlineKeyboardMarkup:  # noqa: D103
     rows = [[(t(lang, f"r.{k}"), f"ar:{a.user_id}:{k}", _tick(a.rights.get(k)))] for k in TELEGRAM_RIGHTS]
     rows.append([(t(lang, "admin.exempt_on") if a.protection_exempt else t(lang, "admin.exempt_off"),
                   f"ab:{a.user_id}", "star" if a.protection_exempt else "shield")])
@@ -185,7 +275,7 @@ def owners_kb(guard: Guard, lang: str) -> InlineKeyboardMarkup:
     rows = [[(f"{t(lang, 'admin.demote')} {name or uid}", f"o:del:{uid}", "remove")]
             for uid, name in guard.store.co_owners.items()]
     rows.append([(t(lang, "owners.add"), "in:owner_add", "add")])
-    return _kb(rows, lang)
+    return _kb(rows, lang, "p:hs")
 
 
 # -------------------------------------------------------------------- texts
@@ -294,7 +384,7 @@ async def send_backup(guard: Guard, m: Message, lang: str) -> None:
 
 
 # ---------------------------------------------------------------- callbacks
-READ_ONLY = ("lg:", "lang", "x")
+READ_ONLY = ("lg:", "lang", "x", "noop", "pubc:", "help")
 
 
 async def _show(cq: CallbackQuery, view: tuple[str, InlineKeyboardMarkup]) -> None:
@@ -344,12 +434,74 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
             s["flags"][flag] = val == "1"
         st.save_settings()
         st.audit(uid, "flags_group", None, None, f"{g}={val}")
+        if val == "0" and set(RULE_GROUPS.get(g, ())) & set(SENSITIVE_FLAGS):
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.off", x=t(lg, f"g.{g}"))))
         await _show(cq, section(guard, f"g:{g}", lang))
-    elif kind == "f" and arg in PROTECTION_FLAGS:
+    elif kind in ("f", "fs") and arg in ALL_FLAGS:
+        if arg == "ocr_images" and not sentinel.ocr_available():
+            await cq.answer(t(lang, "adv.ocr_missing"), show_alert=True)
+            return
         new = st.toggle_flag(arg)
         st.audit(uid, "flag", None, None, f"{arg}={new}")
-        group = next(g for g, flags in RULE_GROUPS.items() if arg in flags)
-        await _show(cq, section(guard, f"g:{group}", lang))
+        if (arg in SENSITIVE_FLAGS and not new) or (arg == "dry_run" and new):
+            key = "sens.on" if new else "sens.off"
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, key, x=t(lg, f"f.{arg}"))))
+        if kind == "fs":
+            target = "samples"
+        elif arg in WATCH_FLAGS:
+            target = "watch"
+        elif arg in EXTRA_FLAGS:
+            target = "adv"
+        else:
+            target = "g:" + next(g for g, flags in RULE_GROUPS.items() if arg in flags)
+        await _show(cq, section(guard, target, lang))
+    elif kind == "sig" and arg in UNKNOWN_SIG_POLICIES:
+        st.set("unknown_signature_policy", arg)
+        st.audit(uid, "unknown_signature_policy", None, None, arg)
+        if arg == "alert":
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.sig_weak")))
+        await _show(cq, section(guard, "sig", lang))
+    elif data == "hl":
+        await cq.answer(t(lang, "working"))
+        text = await health.report(guard, lang)
+        guard.health_score = await health.score(guard)
+        await cq.message.answer(text)
+        return
+    elif data == "id:save":
+        await cq.answer(t(lang, "working"))
+        n = await sentinel.snapshot_all(guard)
+        st.audit(uid, "identity_snapshot", None, True, str(n))
+        await cq.message.answer(f"{ic('ok')} {t(lang, 'identity.saved', n=n)}")
+        await _show(cq, section(guard, "watch", lang))
+        return
+    elif data.startswith("id:keep:"):
+        chat = _int(data[8:])
+        try:
+            done = chat is not None and await sentinel.keep_attempted(guard, chat)
+        except TelegramBadRequest as e:
+            await cq.answer(t(lang, "refused", r=e.message)[:200], show_alert=True)
+            return
+        st.audit(uid, "identity_keep", chat, done)
+        await cq.answer(t(lang, "saved") if done else t(lang, "pub.gone"), show_alert=not done)
+        if done:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        return
+    elif data == "sm:clear":
+        st.clear_samples()
+        st.audit(uid, "samples_clear", None, True)
+        guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.samples_cleared")))
+        await _show(cq, section(guard, "samples", lang))
+    elif data == "noop":
+        pass
+    elif data == "help":
+        from ..i18n import help_text
+
+        await cq.message.answer(help_text(lang))
+    elif kind in ("pub", "pubc"):
+        from .publish import on_publish_callback
+
+        await on_publish_callback(cq, guard, data, lang)
+        return
     elif kind in ("img", "en", "pun", "al"):
         options, key, sec = {"img": (IMAGE_MODES, "image_mode", "img"), "en": (ENGLISH_MODES, "english_mode", "en"),
                              "pun": (PUNISHMENT_MODES, "punishment_mode", "pun"),
@@ -357,12 +509,16 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         if arg in options:
             st.set(key, arg)
             st.audit(uid, key, None, None, arg)
+            if key == "punishment_mode" and arg == "delete_only":
+                guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.pun_weak")))
         await _show(cq, section(guard, sec, lang))
     elif data == "em:toggle":
         on = not s["emergency_mode"]
         await cq.answer(t(lang, "working"))
         results = await guard.set_emergency(on, uid, "Panel toggle")
         await cq.message.answer(emergency_report(on, results, lang))
+        if not on:
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.em_off")))
         await _show(cq, section(guard, "em", lang))
         return
     elif data == "al_public":
@@ -371,6 +527,8 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
     elif data == "w:toggle":
         st.set("forbidden_words_enabled", not s["forbidden_words_enabled"])
         st.audit(uid, "forbidden_words", None, None, str(s["forbidden_words_enabled"]))
+        if not s["forbidden_words_enabled"]:
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.off", x=t(lg, "btn.words"))))
         await _show(cq, section(guard, "words", lang))
     elif data == "w:export":
         if not st.words:
@@ -429,6 +587,7 @@ async def on_callback(cq: CallbackQuery, guard: Guard, state: FSMContext, bot: B
         if chat is not None and guard.is_protected_channel(chat):
             st.remove_channel(chat)
             st.audit(uid, "remove_channel", chat, True)
+            guard.spawn(guard.notify_change(uid, lambda lg: t(lg, "sens.channel_removed")))
             try:
                 await bot.leave_chat(chat)
             except TelegramBadRequest:
@@ -505,6 +664,27 @@ async def on_input(m: Message, state: FSMContext, guard: Guard, bot: Bot) -> Non
         st.set(field, v)
     elif field == "utc_offset" and (v := _num(text.replace("+", ""), -12, 14)) is not None:
         st.set(field, v)
+    elif field == "max_emoji" and (v := _num(text, 0, 200)) is not None:
+        st.set(field, v)
+    elif field == "daily_report_hour" and (v := _num(text, 0, 23)) is not None:
+        st.set(field, v)
+    elif field == "similarity_threshold" and (v := _num(text.rstrip("%"), 40, 95)) is not None:
+        st.set(field, v / 100)
+    elif field == "mass_ban_threshold":
+        p = text.replace(" ", "").split(":")
+        if len(p) == 2 and _num(p[0], 2, 500) and _num(p[1], 5, 3600):
+            st.set("mass_ban_threshold", [int(p[0]), int(p[1])])
+        else:
+            ok = False
+    elif field == "archive_chat_id":
+        if text.lower() == "off":
+            st.set("archive_chat_id", None)
+            s["flags"]["archive_posts"] = False
+            st.save_settings()
+        elif (v := _int(text)) is not None and v < 0 and not guard.is_protected_channel(v):
+            st.set("archive_chat_id", v)
+        else:
+            ok = False
     elif field == "flood":
         if text.lower() == "off":
             s["flags"]["anti_flood"] = False

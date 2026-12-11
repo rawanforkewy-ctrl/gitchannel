@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .constants import DEFAULT_RIGHTS, DEFAULT_SETTINGS, STAT_KEYS, TELEGRAM_RIGHTS
-from .detectors import WordMatcher, normalize
+from .detectors import SampleMatcher, WordMatcher, normalize
 
 log = logging.getLogger(__name__)
 
@@ -40,9 +40,20 @@ CREATE TABLE IF NOT EXISTS audit     (id INTEGER PRIMARY KEY, ts REAL, actor_id 
                                       target_id INTEGER, ok INTEGER, details TEXT);
 CREATE TABLE IF NOT EXISTS co_owners (user_id INTEGER PRIMARY KEY, name TEXT, added_by INTEGER, added_at REAL);
 CREATE TABLE IF NOT EXISTS prefs     (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS posts     (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, fp TEXT NOT NULL,
+                                      media TEXT, ts REAL NOT NULL, archive_id INTEGER,
+                                      PRIMARY KEY (chat_id, message_id));
+CREATE TABLE IF NOT EXISTS samples   (id INTEGER PRIMARY KEY, text TEXT NOT NULL, added_by INTEGER, ts REAL);
+CREATE INDEX IF NOT EXISTS posts_ts ON posts(ts);
 CREATE INDEX IF NOT EXISTS violations_author ON violations(author_id);
 """
 BACKUP_VERSION = 2
+POST_RETENTION_DAYS = 90
+# A real raid post (shared by the owner) so similar mutated copies are caught from day one.
+BUILTIN_RAID_SAMPLES = (
+    "ذكرى ستخلد وتكتب في أعماق كس أمكم بكسرة من العظماء - Team Hell - "
+    "Here, this is the game don't play with us - https://t.me/darkhell18",
+)
 LOG_RETENTION_ROWS = 50_000
 
 
@@ -75,6 +86,7 @@ class Store:
         self._writer: asyncio.Task | None = None
 
         meta = dict(self._conn.execute("SELECT key, value FROM meta"))
+        self._meta_cache: dict[str, str] = {}
         self.settings: dict = copy.deepcopy(DEFAULT_SETTINGS)
         saved = json.loads(meta.get("settings", "{}"))
         flags = dict(self.settings["flags"], **saved.pop("flags", {}))
@@ -107,6 +119,13 @@ class Store:
         }
         self.words: list[str] = [w for (w,) in self._conn.execute("SELECT word FROM words ORDER BY word")]
         self.matcher = WordMatcher(self.words)
+        self.sample_texts: list[str] = [t for (t,) in self._conn.execute("SELECT text FROM samples ORDER BY id")]
+        if not self.sample_texts and "samples_seeded" not in meta:
+            for text in BUILTIN_RAID_SAMPLES:
+                self._conn.execute("INSERT INTO samples (text, added_by, ts) VALUES (?,?,?)", (text, 0, time.time()))
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('samples_seeded', '1')")
+            self.sample_texts = list(BUILTIN_RAID_SAMPLES)
+        self.samples = SampleMatcher(self.sample_texts)
         self.stats: dict[str, int] = dict.fromkeys(STAT_KEYS, 0)
         self.stats.update(dict(self._conn.execute("SELECT key, value FROM stats")))
 
@@ -121,7 +140,7 @@ class Store:
         self.settings["flags"] = {k: v for k, v in self.settings["flags"].items() if k in DEFAULT_SETTINGS["flags"]}
 
         # message_id -> (text, media signature) for edit detection; bounded.
-        self.recent_posts: OrderedDict[tuple[int, int], tuple[str, str | None]] = OrderedDict()
+        self.recent_posts: OrderedDict[tuple[int, int], tuple[str, str | None]] = OrderedDict()  # hot cache of `posts`
 
     # ------------------------------------------------------------ write queue
     async def start(self) -> None:
@@ -263,6 +282,19 @@ class Store:
             (time.time(), author_id, author, violation, content[:1000], action, chat_id),
         )
 
+    def violations_since(self, ts: float) -> list[tuple]:
+        return self._ro.execute("SELECT violation, chat_id FROM violations WHERE ts >= ?", (ts,)).fetchall()
+
+    def meta_get(self, key: str) -> str | None:
+        if key in self._meta_cache:
+            return self._meta_cache[key]
+        row = self._ro.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def meta_set(self, key: str, value: str) -> None:
+        self._meta_cache[key] = value
+        self._w("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
     def per_channel_counts(self) -> list[tuple[int, int]]:
         return self._ro.execute(
             "SELECT chat_id, COUNT(*) FROM violations WHERE chat_id IS NOT NULL GROUP BY chat_id ORDER BY 2 DESC"
@@ -353,12 +385,54 @@ class Store:
     def prune(self) -> None:
         for table in ("violations", "audit"):
             self._w(f"DELETE FROM {table} WHERE id <= (SELECT MAX(id) FROM {table}) - ?", (LOG_RETENTION_ROWS,))
+        self._w("DELETE FROM posts WHERE ts < ?", (time.time() - POST_RETENTION_DAYS * 86400,))
 
     # ----------------------------------------------------------- edit cache
-    def remember_post(self, chat_id: int, message_id: int, text: str, media: str | None) -> None:
-        self.recent_posts[(chat_id, message_id)] = (text, media)
+    def remember_post(self, chat_id: int, message_id: int, fp: str, media: str | None) -> None:
+        """Fingerprint of a clean post, kept on disk so edit detection still
+        works after a restart (no mass deletion when a buttons bot edits old posts)."""
+        self.recent_posts[(chat_id, message_id)] = (fp, media)
         if len(self.recent_posts) > 20_000:
             self.recent_posts.popitem(last=False)
+        self._w("INSERT INTO posts (chat_id, message_id, fp, media, ts) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(chat_id, message_id) DO UPDATE SET fp=excluded.fp, media=excluded.media",
+                (chat_id, message_id, fp, media, time.time()))
+
+    def post_record(self, chat_id: int, message_id: int) -> tuple[str, str | None] | None:
+        rec = self.recent_posts.get((chat_id, message_id))
+        if rec is not None:
+            return rec
+        row = self._ro.execute("SELECT fp, media FROM posts WHERE chat_id=? AND message_id=?",
+                               (chat_id, message_id)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def forget_post(self, chat_id: int, message_id: int) -> None:
+        self.recent_posts.pop((chat_id, message_id), None)
+        self._w("DELETE FROM posts WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+
+    def set_archive_id(self, chat_id: int, message_id: int, archive_id: int) -> None:
+        self._w("UPDATE posts SET archive_id=? WHERE chat_id=? AND message_id=?", (archive_id, chat_id, message_id))
+
+    def archived(self, chat_id: int, limit: int) -> list[int]:
+        """Archive message ids of the newest `limit` posts, oldest first."""
+        rows = self._ro.execute("SELECT archive_id FROM posts WHERE chat_id=? AND archive_id IS NOT NULL "
+                                "ORDER BY message_id DESC LIMIT ?", (chat_id, limit)).fetchall()
+        return [r[0] for r in reversed(rows)]
+
+    # ---------------------------------------------------------- raid samples
+    def add_sample(self, text: str, by: int) -> bool:
+        text = text.strip()[:4000]
+        if not text or text in self.sample_texts:
+            return False
+        self.sample_texts.append(text)
+        self.samples = SampleMatcher(self.sample_texts)
+        self._w("INSERT INTO samples (text, added_by, ts) VALUES (?,?,?)", (text, by, time.time()))
+        return True
+
+    def clear_samples(self) -> None:
+        self.sample_texts = []
+        self.samples = SampleMatcher([])
+        self._w("DELETE FROM samples")
 
     # ---------------------------------------------------------------- seeding
     def is_empty(self) -> bool:

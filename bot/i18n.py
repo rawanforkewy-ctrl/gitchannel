@@ -243,8 +243,8 @@ S: dict[str, tuple[str, str]] = {
     "nothing_cancel": ("ماكو شي ينلغي.", "Nothing to cancel."),
     "working": ("جاري التنفيذ…", "Working…"),
     "refused": ("تيليجرام رفض: {r}", "Telegram refused: {r}"),
-    "start": ("البوت شغّال. التنبيهات توصلك هنا.\n/panel للوحة التحكم، /help للمساعدة.",
-              "Channel Guard is running. Alerts reach you here.\n/panel for the control panel, /help for help."),
+    "start": ("◈ <b>Channel Guard</b> شغّال ويحمي قنواتك.\nالتنبيهات توصلك هنا. ابدأ من الأزرار:",
+              "◈ <b>Channel Guard</b> is running and protecting your channels.\nAlerts reach you here. Start below:"),
     "lang.set": ("صارت اللغة عربي.", "Language set to English."),
     "channel.added": ("صرت أحمي <b>{t}</b> (<code>{id}</code>).", "Now protecting <b>{t}</b> (<code>{id}</code>)."),
     "channel.rejected": ("شخص مو مالك (<code>{u}</code>) حاول يضيفني لـ <b>{t}</b>. طلعت منها.",
@@ -313,55 +313,209 @@ S: dict[str, tuple[str, str]] = {
     "prompt.admin_id": ("ارسل رقم المشرف.", "Send the admin's user ID."),
     "prompt.owner_add": ("ارسل رقم المستخدم اللي تريده مالك.", "Send the user ID to make an owner."),
     "prompt.sig": ("ارسل التوقيع بالضبط مثل ما يطلع تحت منشوراته.", "Send the exact signature shown under their posts."),
+    'g.languages': ('اللغات والنصوص الغريبة', 'Languages & odd text'),
+    'f.anti_similar': ('كشف الكسرات المشابهة لعينات محفوظة', 'Match learned raid samples'),
+    'f.block_rich_message': ('الرسائل المنسّقة (Rich)', 'Rich messages'),
+    'f.block_cyrillic': ('الحروف الروسية (سيريلية)', 'Cyrillic script'),
+    'f.block_cjk': ('الصينية واليابانية والكورية', 'Chinese / Japanese / Korean'),
+    'f.block_hebrew': ('العبرية', 'Hebrew'),
+    'f.block_indic': ('الهندية وأخواتها', 'Indic scripts'),
+    'f.block_zalgo': ('النص المشوّه (Zalgo)', 'Zalgo / garbled text'),
+    'f.watch_admins': ('مراقبة إضافة وإزالة المشرفين', 'Watch admin changes'),
+    'f.watch_mass_bans': ('كشف الحظر الجماعي للمشتركين', 'Detect mass bans'),
+    'f.watch_renames': ('كشف تغيير أسماء المشرفين', 'Watch admin renames'),
+    'f.lock_identity': ('قفل اسم وصورة ووصف القناة', 'Lock channel name, photo, description'),
+    'f.identity_emergency': ('الطوارئ عند محاولة تغيير الهوية', 'Emergency on identity change'),
+    'f.dry_run': ('وضع التجربة (يبلّغ بدون حذف)', 'Dry run (report, never delete)'),
+    'f.daily_report': ('تقرير يومي', 'Daily report'),
+    'f.archive_posts': ('أرشفة كل منشور', 'Archive every post'),
+    'f.ocr_images': ('قراءة النص داخل الصور (OCR)', 'Read text inside images (OCR)'),
+    'v.similar': ('يشبه كسرة محفوظة', 'Similar to a learned raid'),
+    'v.emoji': ('إيموجي أكثر من الحد', 'Too many emoji'),
+    'act.dry_run': ('وضع التجربة: ما انحذف شي', 'DRY RUN: nothing was deleted'),
+    'alert.unknown_sig_soft': ('توقيع غير مربوط <b>{sig}</b> خالف قاعدة (مرة {n} خلال ساعة). انحذف المنشور. اربطه بـ <code>/setsignature رقم {sig}</code>. بالمرة الثالثة تتشغّل الطوارئ.', 'Unmapped signature <b>{sig}</b> broke a rule (hit {n} this hour). The post was deleted. Map it with <code>/setsignature id {sig}</code>. A 3rd hit triggers emergency.'),
+    'channel.unreachable': ('ما أگدر أوصل لهالقنوات: {c}\nالبوت مو موجود بيها أو انشال. ضيفه كمشرف، أو شيلها من /panel ← الأمان ← القنوات.', 'I cannot reach these channels: {c}\nThe bot is not in them or was removed. Add it as admin, or remove them in /panel → Security → Channels.'),
+    'watch.admin_added': ('بـ <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) أضاف مشرف جديد <b>{target}</b> (<code>{tid}</code>) بدون إذن مالك. حساب المشرف غالباً مخترق.\nتجميد الفاعل: {r}\nإلغاء المشرف الجديد: {u}\nالطوارئ شغّالة.', 'In <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) added a new admin <b>{target}</b> (<code>{tid}</code>) without an owner. The account is likely compromised.\nFreeze actor: {r}\nUndo new admin: {u}\nEmergency is ON.'),
+    'watch.admin_removed': ('بـ <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) شال المشرف <b>{target}</b> (<code>{tid}</code>) بدون إذن مالك.\nتجميد الفاعل: {r}\nالطوارئ شغّالة. رجّع المشرف يدوياً إذا كان شيله غلط.', 'In <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) removed admin <b>{target}</b> (<code>{tid}</code>) without an owner.\nFreeze actor: {r}\nEmergency is ON. Re-add the admin manually if this was wrong.'),
+    'watch.admin_changed': ('بـ <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) غيّر صلاحيات <b>{target}</b> (<code>{tid}</code>) بدون إذن مالك.\nتجميد الفاعل: {r}\nالطوارئ شغّالة.', 'In <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) changed the rights of <b>{target}</b> (<code>{tid}</code>) without an owner.\nFreeze actor: {r}\nEmergency is ON.'),
+    'watch.mass_bans': ('بـ <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) حظر {n} مشتركين خلال {s} ثانية.\nتجميد الفاعل: {r}\nالطوارئ شغّالة.', 'In <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) banned {n} subscribers within {s}s.\nFreeze actor: {r}\nEmergency is ON.'),
+    'watch.owner_changed': ('ملكية <b>{c}</b> انتقلت إلى <b>{who}</b> (<code>{id}</code>). إذا ما إنت اللي نقلتها، تواصل مع دعم تيليجرام فوراً. الطوارئ شغّالة.', 'Ownership of <b>{c}</b> moved to <b>{who}</b> (<code>{id}</code>). If you did not do this, contact Telegram support now. Emergency is ON.'),
+    'watch.chat_owner_changed': ('تيليجرام أبلغ إن مالك <b>{c}</b> تغيّر. الطوارئ شغّالة.', 'Telegram reports the owner of <b>{c}</b> changed. Emergency is ON.'),
+    'watch.chat_owner_left': ('تيليجرام أبلغ إن مالك <b>{c}</b> غادر القناة. الطوارئ شغّالة.', 'Telegram reports the owner of <b>{c}</b> left. Emergency is ON.'),
+    'watch.rename': ('بـ <b>{c}</b>: المشرف <code>{id}</code> غيّر اسمه من <b>{old}</b> إلى <b>{new}</b>.', 'In <b>{c}</b>: admin <code>{id}</code> renamed from <b>{old}</b> to <b>{new}</b>.'),
+    'watch.rename_clash': ('بـ <b>{c}</b>: المشرف <code>{id}</code> غيّر اسمه من <b>{old}</b> إلى <b>{new}</b>، وهذا الاسم صار يطابق مشرف ثاني. محاولة انتحال محتملة. منشوراته الموقّعة راح تنعامل كمجهولة.', 'In <b>{c}</b>: admin <code>{id}</code> renamed from <b>{old}</b> to <b>{new}</b>, which now matches another admin. Possible impersonation; their signed posts will be treated as unknown.'),
+    'identity.reverted': ('محاولة تغيير {w} بـ <b>{c}</b>. البوت رجّعه. إذا إنت اللي غيّرته، احفظ الهوية الجديدة من /panel ← الأمان ← المراقبة والهوية.', 'Someone changed the {w} of <b>{c}</b>; the bot restored it. If it was you, save the new identity in /panel → Security → Watch & identity.'),
+    'identity.username': ('معرّف <b>{c}</b> تغيّر من @{old} إلى @{new}. البوت ما يگدر يرجّعه، فرجّعه إنت بسرعة قبل ما أحد ياخذ المعرّف القديم.', 'The username of <b>{c}</b> changed from @{old} to @{new}. Bots cannot restore usernames: restore it yourself before someone takes the old one.'),
+    'identity.failed': ('فشل استرجاع {w}: {r}. تأكد إن البوت عنده صلاحية تغيير معلومات القناة.', 'Restoring the {w} failed: {r}. Make sure the bot has Change channel info.'),
+    'identity.saved': ('انحفظت هوية {n} قناة (الاسم، الصورة، الوصف، المعرّف).', 'Saved the identity of {n} channel(s) (name, photo, description, username).'),
+    'identity.none': ('ما محفوظة بعد', 'not saved yet'),
+    'report.title': ('التقرير اليومي', 'Daily report'),
+    'report.total': ('مخالفات آخر 24 ساعة: <b>{n}</b>', 'Violations in the last 24h: <b>{n}</b>'),
+    'report.ok': ('الحالة: كلشي سليم.', 'Status: all good.'),
+    'report.attention': ('الحالة: أكو شي يحتاج انتباه، افتح /health', 'Status: needs attention, open /health'),
+    'hub.protection': ('الحماية', 'Protection'),
+    'hub.security': ('الأمان', 'Security'),
+    'hub.system': ('النظام', 'System'),
+    'hub.protection_title': ('<b>الحماية</b>\nشنو ينحذف من المنشورات:', '<b>Protection</b>\nWhat gets deleted:'),
+    'hub.security_title': ('<b>الأمان</b>\nحماية القناة من الاختراق:', '<b>Security</b>\nTakeover defences:'),
+    'hub.system_title': ('<b>النظام</b>\nالتنبيهات والإعدادات والبيانات:', '<b>System</b>\nAlerts, settings and data:'),
+    'btn.watch': ('المراقبة والهوية', 'Watch & identity'),
+    'btn.samples': ('عينات الكسرات', 'Raid samples'),
+    'btn.publish': ('النشر الآمن', 'Safe publishing'),
+    'btn.health': ('فحص الصحة', 'Health check'),
+    'btn.quick_em': ('طوارئ', 'Emergency'),
+    'dash.title': ('<b>Channel Guard</b> · لوحة التحكم', '<b>Channel Guard</b> · Control panel'),
+    'dash.channels': ('القنوات', 'Channels'),
+    'dash.rules': ('القواعد المفعّلة', 'Active rules'),
+    'dash.emergency': ('الطوارئ', 'Emergency'),
+    'dash.health': ('صحة النظام', 'System health'),
+    'dash.on': ('شغّال', 'ON'),
+    'dash.off': ('مطفي', 'off'),
+    'dash.dry': ('وضع التجربة شغّال: البوت ما يحذف شي', 'Dry run is ON: nothing is deleted'),
+    'dash.need': ('{n} تحتاج انتباه', '{n} need attention'),
+    'watch.title': ('<b>المراقبة والهوية</b>\nتيليجرام يگول للبوت <b>منو</b> أضاف أو شال مشرف أو حظر مشتركين، فيكشف الحساب المخترق حتى لو ما نشر شي.\n\nالهوية المحفوظة: {snap}', '<b>Watch & identity</b>\nTelegram tells the bot <b>who</b> adds or removes admins or bans subscribers, so a compromised account is caught even before it posts.\n\nSaved identity: {snap}'),
+    'watch.save': ('حفظ الهوية الحالية', 'Save current identity'),
+    'watch.bans': ('حد الحظر الجماعي: {n} خلال {s} ث', 'Mass-ban limit: {n} in {s}s'),
+    'samples.title': ('<b>عينات الكسرات</b>: {n}\nأي منشور يشبه عينة محفوظة (حتى لو تغيّرت بعض كلماته) ينعامل ككسرة ويشغّل الطوارئ.\nأضف عينة: ارسل أو حوّل منشور الكسرة للبوت، ورد عليه بـ /learn', '<b>Raid samples</b>: {n}\nA post similar to a saved sample (even with words changed) is treated as a raid and triggers emergency.\nAdd one: send or forward the raid post to the bot and reply to it with /learn'),
+    'samples.clear': ('حذف كل العينات', 'Delete all samples'),
+    'samples.threshold': ('درجة التشابه: {n}%', 'Similarity threshold: {n}%'),
+    'samples.added': ('انحفظت العينة. صار عندك {n} عينة.', 'Sample saved. You now have {n}.'),
+    'samples.exists': ('هذي العينة محفوظة من قبل، أو النص قصير.', 'Already saved, or the text is too short.'),
+    'samples.usage': ('رد بـ /learn على منشور كسرة (ارسله أو حوّله للبوت أول).', 'Reply /learn to a raid post (send or forward it to the bot first).'),
+    'sig.title': ('سياسة التوقيع المجهول', 'Unknown-signature policy'),
+    'sig.emergency': ('الطوارئ فوراً', 'Emergency immediately'),
+    'sig.alert': ('حذف + تنبيه، والطوارئ بالمرة الثالثة', 'Delete + alert, emergency on 3rd hit'),
+    'adv.emoji_max': ('أقصى إيموجي بالمنشور: {v}', 'Max emoji per post: {v}'),
+    'adv.report_hour': ('وقت التقرير اليومي: {v}:00', 'Daily report hour: {v}:00'),
+    'adv.archive': ('قناة الأرشيف: {v}', 'Archive channel: {v}'),
+    'adv.ocr_missing': ('OCR غير متوفر بهذا السيرفر', 'OCR not available on this server'),
+    'prompt.mass_ban_threshold': ('حد الحظر الجماعي بصيغة عدد:ثواني، مثل <code>5:60</code>.', 'Mass-ban limit as count:seconds, e.g. <code>5:60</code>.'),
+    'prompt.similarity_threshold': ('درجة التشابه بالمئة (40-95):', 'Similarity threshold in percent (40-95):'),
+    'prompt.max_emoji': ('أقصى عدد إيموجي بالمنشور (0 = بلا حد):', 'Max emoji per post (0 = unlimited):'),
+    'prompt.daily_report_hour': ('ساعة التقرير اليومي (0-23) بتوقيتك:', 'Daily report hour (0-23), your time:'),
+    'prompt.archive_chat_id': ('رقم قناة الأرشيف الخاصة (رقم سالب، والبوت مشرف بيها)، أو <code>off</code>.', 'Private archive channel ID (negative, bot must be admin there), or <code>off</code>.'),
+    'health.title': ('<b>فحص الصحة</b> · {score}/100', '<b>Health check</b> · {score}/100'),
+    'health.ok_all': ('كلشي مضبوط. البوت بأقوى حالاته.', 'Everything is set. The bot is at full strength.'),
+    'health.unreachable': ('البوت مو موجود بـ <code>{c}</code>. ضيفه كمشرف أو شيل القناة.', 'The bot is not in <code>{c}</code>. Add it as admin or remove the channel.'),
+    'health.rights': ('بـ <b>{c}</b> البوت ناقصته: {r}', 'In <b>{c}</b> the bot lacks: {r}'),
+    'health.info_right': ('بـ <b>{c}</b> قفل الهوية يحتاج صلاحية «تغيير معلومات القناة».', 'In <b>{c}</b> the identity lock needs «Change channel info».'),
+    'health.no_snapshot': ('قفل الهوية مفعّل بس ما محفوظة هوية. اضغط «حفظ الهوية الحالية».', 'Identity lock is on but nothing is saved. Press «Save current identity».'),
+    'health.unregistered': ('مشرفين ما رفعهم البوت (ما يگدر يجمّدهم): {u}. نزّلهم وارفعهم من جديد بـ /promote.', 'Admins the bot did not promote (it cannot freeze them): {u}. Demote and re-add them with /promote.'),
+    'health.unmapped': ('مشرفين بدون توقيع مربوط: {u}. اربطهم بـ /setsignature.', 'Admins without a mapped signature: {u}. Map them with /setsignature.'),
+    'health.emergency': ('وضع الطوارئ شغّال.', 'Emergency mode is ON.'),
+    'health.dry': ('وضع التجربة شغّال: البوت ما يحذف المخالفات.', 'Dry run is ON: violations are not deleted.'),
+    'health.no_channels': ('ماكو قنوات محمية.', 'No protected channels.'),
+    'health.words_empty': ('الكلمات المحظورة مفعّلة بس القائمة فارغة.', 'Forbidden words are on but the list is empty.'),
+    'health.watch_off': ('مراقبة المشرفين مطفية.', 'Admin watch is off.'),
+    'health.fix': ('الحل', 'Fix'),
+    'pub.title': ('<b>النشر الآمن</b>\nإنت تنشر عن طريق البوت: رد بـ /post على أي رسالة هنا، والبوت ينشرها بالقناة. منشورات البوت ما تنفحص، فتگدر تنشر روابط وأي شي.\n\nالمشرفين: نفس الطريقة، بس منشورهم يوصلك للموافقة أول. بعدها تگدر تشيل صلاحية النشر من كل المشرفين، فحتى لو انخترق حساب، ما يگدر ينشر شي.\n\nبانتظار الموافقة: {n}', "<b>Safe publishing</b>\nPublish through the bot: reply /post to any message here and the bot posts it in the channel. The bot's own posts are not checked, so links are fine.\n\nAdmins: same, but their post comes to you for approval first. Then you can remove the posting right from every admin, so even a hacked account cannot post.\n\nPending: {n}"),
+    'pub.usage': ('رد بـ /post على الرسالة اللي تريد تنشرها.', 'Reply /post to the message you want to publish.'),
+    'pub.pick': ('بأي قناة تريد تنشر؟', 'Publish in which channel?'),
+    'pub.done': ('انتشر بـ <b>{c}</b>.', 'Published in <b>{c}</b>.'),
+    'pub.failed': ('فشل النشر: {r}', 'Publishing failed: {r}'),
+    'pub.sent': ('منشورك وصل للملاك للموافقة.', 'Your post was sent to the owners for approval.'),
+    'pub.review': ('<b>منشور للموافقة</b> من <b>{who}</b> (<code>{id}</code>) إلى <b>{c}</b>.{hint}', '<b>Post for approval</b> from <b>{who}</b> (<code>{id}</code>) to <b>{c}</b>.{hint}'),
+    'pub.hint': ('\n⚠︎ ينبّه: يخالف قاعدة «{v}».', '\n⚠︎ Note: breaks the rule «{v}».'),
+    'pub.approve': ('موافقة ونشر', 'Approve & publish'),
+    'pub.reject': ('رفض', 'Reject'),
+    'pub.approved': ('تمت الموافقة والنشر.', 'Approved and published.'),
+    'pub.rejected': ('انرفض.', 'Rejected.'),
+    'pub.gone': ('هذا الطلب انتهى أو انعالج من قبل.', 'This request expired or was already handled.'),
+    'pub.your_rejected': ('منشورك انرفض.', 'Your post was rejected.'),
+    'pub.your_approved': ('منشورك انتشر.', 'Your post was published.'),
+    'repost.done': ('انعاد نشر {n} منشور من الأرشيف.', 'Re-published {n} archived post(s).'),
+    'repost.usage': ('/repost <code>عدد</code> يعيد نشر آخر منشورات مؤرشفة (بعد حذف جماعي). يحتاج الأرشيف مفعّل.', '/repost <code>count</code> re-publishes the latest archived posts (after a mass deletion). Needs the archive on.'),
+    'f.block_usernames': ('منع المعرّفات (@قناة @بوت)', 'Block @usernames'),
+    'watch.unsigned': ('بـ <b>{c}</b> وصل منشور <b>بدون توقيع</b> بعد ما كانت المنشورات موقّعة. ممكن أحد طفّى «توقيع المنشورات» حتى ما ينعرف. إذا ما إنت، شغّل «منع المنشورات بدون توقيع» من قواعد السلوك.', 'In <b>{c}</b> an <b>unsigned</b> post arrived although posts were signed before. Someone may have turned off «Sign messages» to stay anonymous. If it was not you, enable «Block unsigned posts» in the behaviour rules.'),
+    'watch.bot_tampered': ('بـ <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) {act} البوت. المالك فقط لازم يسوي هالشي، فغالباً الحساب مخترق.\nتجميد الفاعل: {r}\nالطوارئ شغّالة.', 'In <b>{c}</b>: <b>{who}</b> (<code>{id}</code>) {act} the bot. Only an owner should do this, so the account is likely compromised.\nFreeze actor: {r}\nEmergency is ON.'),
+    'act.bot_removed': ('شال', 'removed'),
+    'act.bot_limited': ('قلّل صلاحيات', 'reduced the rights of'),
+    'sens.title': ('تنبيه للملاك', 'Owner notice'),
+    'sens.body': ('<b>{who}</b> (<code>{id}</code>) سوّى تغيير يضعّف الحماية: <b>{what}</b>', '<b>{who}</b> (<code>{id}</code>) made a change that weakens protection: <b>{what}</b>'),
+    'sens.off': ('أطفأ «{x}»', 'turned off «{x}»'),
+    'sens.on': ('شغّل «{x}»', 'turned on «{x}»'),
+    'sens.em_off': ('أطفأ وضع الطوارئ', 'turned emergency mode off'),
+    'sens.channel_removed': ('شال قناة من الحماية', 'removed a channel from protection'),
+    'sens.samples_cleared': ('حذف كل عينات الكسرات', 'deleted all raid samples'),
+    'sens.pun_weak': ('غيّر العقوبة إلى «حذف فقط»', 'set punishment to «Delete only»'),
+    'sens.sig_weak': ('غيّر سياسة التوقيع المجهول إلى «حذف + تنبيه»', 'set the unknown-signature policy to «Delete + alert»'),
+    'sens.restore': ('استرجع نسخة احتياطية', 'restored a backup'),
+    'sens.owner_added': ('أضاف مالك جديد <code>{x}</code>', 'added a new owner <code>{x}</code>'),
+    'btn.panel_open': ('فتح لوحة التحكم', 'Open control panel'),
+    'btn.help': ('المساعدة', 'Help'),
+    'identity.keep': ('أنا غيّرتها، احفظ الهوية الجديدة', 'It was me, keep the new identity'),
+    'pub.too_many': ('عندك 5 منشورات تنتظر الموافقة. انتظر رد الملاك.', 'You have 5 posts awaiting approval. Wait for the owners.'),
 }
 
 HELP = (
-    """<b>Channel Guard</b>
-كل الإدارة تصير هنا بالخاص.
+    """◈ <b>Channel Guard</b> · المساعدة
+━━━━━━━━━━━━━━
+كل الإدارة هنا بالخاص. أسهل بداية: /panel ثم «فحص الصحة».
 
-<b>للجميع (ملاك ومشرفين)</b>
-/stats الإحصائيات · /logs السجلات · /check فحص صلاحيات البوت · /lang تبديل اللغة
+<b>⚙︎ التحكم</b>
+/panel لوحة التحكم
+/health فحص الصحة: نقاط ضعف الحماية وحل كل وحدة
+/emergency تشغيل/إطفاء الطوارئ
 
-<b>للملاك</b>
-/panel لوحة التحكم الكاملة
-/test فحص نص: أي قاعدة يخالف
-/emergency تشغيل وإطفاء الطوارئ
+<b>✎ النشر الآمن</b>
+/post رد بيه على أي رسالة هنا حتى تنتشر بالقناة عن طريق البوت
+(منشورات المشرفين توصل للملاك للموافقة)
+
+<b>◈ الكسرات</b>
+/test فحص نص: أي قاعدة يخالف (بدون حذف)
+/learn رد بيه على منشور كسرة حتى يتعلّمه البوت
+
+<b>♜ المشرفين</b>
 /promote <code>رقم</code> · /demote <code>رقم</code>
 /restrict <code>رقم</code> · /unrestrict <code>رقم</code>
-/setright <code>رقم صلاحية on|off</code> · /rights <code>رقم</code>
-/setsignature <code>رقم التوقيع</code>
-/admins · /channels · /backup · /restore (رد على ملف)
+/setsignature <code>رقم التوقيع</code> · /rights <code>رقم</code>
+/admins
 
-<b>للمالك الأساسي</b>
+<b>⇩ البيانات</b>
+/backup · /restore (رد على ملف) · /snapshot حفظ هوية القناة
+/repost <code>عدد</code> إعادة نشر من الأرشيف · /channels
+
+<b>♚ المالك الأساسي</b>
 /addowner <code>رقم</code> · /delowner <code>رقم</code>
 
-<b>ملاحظات</b>
-• البوت يعدّل صلاحيات المشرفين اللي هو رفعهم بس.
-• المشرفين خاضعين للقواعد، والملاك ما يتعرفون من التوقيع لأن التوقيع مجرد اسم.
-• لازم تكتب /start للبوت مرة وحدة حتى توصلك التنبيهات.""",
-    """<b>Channel Guard</b>
-Everything is managed here, in private.
+<b>للجميع</b>
+/stats · /logs · /check · /lang
 
-<b>Everyone (owners and admins)</b>
-/stats · /logs · /check bot rights · /lang switch language
+<i>البوت يعدّل صلاحيات المشرفين اللي هو رفعهم بس. اكتب /start مرة وحدة حتى توصلك التنبيهات.</i>""",
+    """◈ <b>Channel Guard</b> · Help
+━━━━━━━━━━━━━━
+Everything is managed here, in private. Easiest start: /panel then «Health check».
 
-<b>Owners</b>
-/panel full control panel
-/test check which rule a text breaks
+<b>⚙︎ Control</b>
+/panel control panel
+/health health check: weak spots and how to fix each
 /emergency toggle emergency mode
+
+<b>✎ Safe publishing</b>
+/post reply with it to any message here to publish it via the bot
+(admins' posts go to the owners for approval)
+
+<b>◈ Raids</b>
+/test which rule a text breaks (nothing is deleted)
+/learn reply with it to a raid post so the bot learns it
+
+<b>♜ Admins</b>
 /promote <code>id</code> · /demote <code>id</code>
 /restrict <code>id</code> · /unrestrict <code>id</code>
-/setright <code>id right on|off</code> · /rights <code>id</code>
-/setsignature <code>id signature</code>
-/admins · /channels · /backup · /restore (reply to a file)
+/setsignature <code>id signature</code> · /rights <code>id</code>
+/admins
 
-<b>Primary owner</b>
+<b>⇩ Data</b>
+/backup · /restore (reply to a file) · /snapshot save channel identity
+/repost <code>count</code> re-publish from the archive · /channels
+
+<b>♚ Primary owner</b>
 /addowner <code>id</code> · /delowner <code>id</code>
 
-<b>Notes</b>
-• The bot can only change rights of admins it promoted itself.
-• Admins are subject to the rules. Owners are never identified by signature (it is just a name).
-• Send /start once so alerts can reach you.""",
+<b>Everyone</b>
+/stats · /logs · /check · /lang
+
+<i>The bot can only change rights of admins it promoted. Send /start once so alerts reach you.</i>""",
 )
 
 

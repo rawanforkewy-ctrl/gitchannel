@@ -22,12 +22,26 @@ class FakeBot:
     def __init__(self):
         self.calls = []
         self.live_admins = []  # what get_chat_administrators returns
+        self.fail: dict[str, str] = {}  # method -> TelegramAPIError message to raise
+        self.chat = SimpleNamespace(title="Chan", description="desc", username="chan", photo=None)
+        self._n = 1000
 
     def __getattr__(self, name):
         async def call(*a, **k):
             self.calls.append((name, a, k))
+            if name in self.fail:
+                from aiogram.exceptions import TelegramBadRequest
+                from aiogram.methods import GetMe
+                raise TelegramBadRequest(method=GetMe(), message=self.fail[name])
             if name == "get_chat_administrators":
                 return self.live_admins
+            if name == "get_chat":
+                return self.chat
+            if name == "me":
+                return SimpleNamespace(id=999)
+            if name in ("copy_message", "send_message"):
+                self._n += 1
+                return SimpleNamespace(message_id=self._n)
         return call
 
 
@@ -95,8 +109,10 @@ def test_admin_protection_exemption_bypasses_all_rules_and_persists(env):
     run(_post(guard, msg(text="k.com", sig="Ali")))
     assert "delete_message" not in bot.names()
 
+    from bot.content import text_fingerprint
     from bot.engine import Actor, evaluate_edit
 
+    guard.store.remember_post(CH, 7, text_fingerprint(msg(mid=7, text="original")), None)
     edited = msg(mid=7, text="modified", sig="Ali", edit_date=int(time.time()))
     assert evaluate_edit(edited, Actor("admin", 55, verified=True), guard.store) is None
     # Not verified by the live admin list -> no exemption.

@@ -12,7 +12,7 @@ import html
 import logging
 import string
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -20,7 +20,8 @@ from aiogram.types import Message
 
 from . import detectors as d
 from .config import Config
-from .constants import NO_RIGHTS, REQUIRED_BOT_RIGHTS
+from .constants import NO_RIGHTS, OPTIONAL_BOT_RIGHTS, REQUIRED_BOT_RIGHTS
+from .content import extract
 from .engine import Actor, Verdict
 from .i18n import t
 from .icons import ic
@@ -44,6 +45,20 @@ class Guard:
         self._emergency_lock = asyncio.Lock()
         self._digest: dict[int, list[str]] = defaultdict(list)
         self._digest_task: asyncio.Task | None = None
+        self.unreachable: set[int] = set()
+        self._albums: dict[tuple[int, str], dict] = {}  # (chat, media_group_id) -> {"ids", "ts", "condemned"}
+        self._unknown_sig_hits: dict[str, deque] = defaultdict(deque)
+        self._bans: dict[tuple[int, int], deque] = defaultdict(deque)  # (chat, admin) -> ban timestamps
+        self._names: dict[int, dict[int, str]] = {}  # chat -> {admin id: display name}
+        self._self_change: dict[int, float] = {}
+        self._attempted: dict[int, dict] = {}  # chat -> identity values someone tried to set (and we reverted)  # chat -> until when identity service msgs are our own
+        self._me_id: int | None = None
+        self._opt_rights: dict[int, dict[str, bool]] = {}
+        self._last_signed: dict[int, float] = {}
+        self._unsigned_alerted: dict[int, float] = {}
+        self.pending: dict[int, dict] = {}  # safe-publishing submissions awaiting an owner
+        self.health_score: int | None = None  # cached, refreshed by the maintenance loop and /health
+        self.data_dir = cfg.db_path.parent
 
     # ------------------------------------------------------------------ roles
     @property
@@ -99,9 +114,9 @@ class Guard:
         await self._flush_digest()
 
     # --------------------------------------------------------------- identity
-    async def _channel_admins(self, chat_id: int) -> list | None:
+    async def _channel_admins(self, chat_id: int, max_age: float = 300) -> list | None:
         ts, admins = self._admin_cache.get(chat_id, (0.0, None))
-        if admins is not None and time.monotonic() - ts < 300:
+        if admins is not None and time.monotonic() - ts < max_age:
             return admins
         try:
             admins = await self.bot.get_chat_administrators(chat_id)
@@ -131,7 +146,9 @@ class Guard:
             return Actor("unknown_signed", None, sig)
 
         holders: set[int] = set()
-        live = await self._channel_admins(m.chat.id)
+        # Fresh list (<=15s): a stale one would let an admin rename to a colleague
+        # and post before the cache notices, borrowing their identity.
+        live = await self._channel_admins(m.chat.id, max_age=15)
         for member in live or []:
             u = member.user
             names = (u.full_name, u.first_name, getattr(member, "custom_title", None))
@@ -158,13 +175,20 @@ class Guard:
             return rights
         try:
             me = await self.bot.me()
+            self._me_id = me.id
             member = await self.bot.get_chat_member(chat_id, me.id)
             rights = {r: bool(getattr(member, r, False)) for r in REQUIRED_BOT_RIGHTS}
+            self._opt_rights[chat_id] = {r: bool(getattr(member, r, False)) for r in OPTIONAL_BOT_RIGHTS}
         except TelegramAPIError as e:
             log.warning("Could not read the bot's own rights in %s: %s", chat_id, e)
             rights = dict.fromkeys(REQUIRED_BOT_RIGHTS, False)
         self._bot_rights[chat_id] = (time.monotonic(), rights)
         return rights
+
+    async def optional_rights(self, chat_id: int) -> dict[str, bool]:
+        if chat_id not in self._opt_rights:
+            await self.bot_rights(chat_id, force=True)
+        return self._opt_rights.get(chat_id, {})
 
     async def watch_rights(self) -> None:
         """Tell owners when the bot loses a required right in a channel."""
@@ -187,20 +211,48 @@ class Guard:
         return self._titles[chat_id]
 
     async def apply_rights(self, user_id: int, rights: dict) -> tuple[bool, str]:
+        """Apply rights in every protected channel. A channel the bot is no
+        longer in ("chat not found") is reported but does not count as a
+        failure, so one stale channel cannot block promotions everywhere."""
         channel_ids = self.channel_ids
         if not channel_ids:
             return False, "No protected channels are registered."
         results = await asyncio.gather(*(self._apply_rights(c, user_id, rights) for c in channel_ids))
-        failures = [f"{c}: {msg}" for c, (ok, msg) in zip(channel_ids, results, strict=True) if not ok]
-        return (not failures, "OK" if not failures else " | ".join(failures))
+        failures, skipped = [], []
+        for c, (ok, msg) in zip(channel_ids, results, strict=True):
+            if ok:
+                continue
+            (skipped if _unreachable(msg) else failures).append(f"{c}: {msg}")
+            if _unreachable(msg):
+                self.unreachable.add(c)
+        reachable_ok = len(failures) == 0 and len(skipped) < len(channel_ids)
+        note = " | ".join(failures + [f"skipped {x}" for x in skipped]) or "OK"
+        return reachable_ok, note
 
     async def _apply_rights(self, chat_id: int, user_id: int, rights: dict) -> tuple[bool, str]:
         try:
             await self.bot.promote_chat_member(chat_id, user_id, is_anonymous=False, **dict(NO_RIGHTS, **rights))
             self.invalidate_admin_cache()
+            self.unreachable.discard(chat_id)
             return True, "OK"
         except TelegramAPIError as e:
             return False, e.message
+
+    async def validate_channels(self) -> list[int]:
+        """Startup check: tell owners about channels the bot cannot reach."""
+        bad = []
+        for c in self.channel_ids:
+            try:
+                await self.bot.get_chat(c)
+                self.unreachable.discard(c)
+            except TelegramAPIError as e:
+                if _unreachable(e.message):
+                    self.unreachable.add(c)
+                    bad.append(c)
+        if bad:
+            await self.notify_owners(lambda lg: ic("warn") + " " + t(
+                lg, "channel.unreachable", c=", ".join(f"<code>{x}</code>" for x in bad)))
+        return bad
 
     async def strip_rights(self, user_id: int) -> tuple[bool, str]:
         return await self.apply_rights(user_id, NO_RIGHTS)
@@ -244,9 +296,37 @@ class Guard:
             return [(a.user_id, ok, resp) for a, (ok, resp) in zip(targets, results, strict=True)]
 
     # ------------------------------------------------------------- enforcement
+    # ----------------------------------------------------------------- albums
+    def _album(self, m: Message) -> dict | None:
+        if not m.media_group_id:
+            return None
+        now = time.monotonic()
+        if len(self._albums) > 500:
+            self._albums = {k: a for k, a in self._albums.items() if now - a["ts"] < 120}
+        return self._albums.setdefault((m.chat.id, m.media_group_id), {"ids": set(), "ts": now, "condemned": False})
+
+    def track_album(self, m: Message) -> None:
+        a = self._album(m)
+        if a is not None:
+            a["ids"].add(m.message_id)
+
+    def album_condemned(self, m: Message) -> bool:
+        a = self._album(m)
+        return bool(a and a["condemned"])
+
+    # ------------------------------------------------------------- enforcement
     async def enforce(self, m: Message, actor: Actor, v: Verdict) -> None:
         chat_id = m.chat.id
+        if self.store.settings["flags"]["dry_run"]:
+            # Test mode: report what WOULD happen, touch nothing.
+            self.store.bump("dry_run")
+            self.spawn(self._report_dry_run(m, actor, v))
+            return
         ids = [m.message_id, *v.burst]
+        album = self._album(m)
+        if album is not None:  # one bad item condemns the whole album, including items still arriving
+            album["condemned"] = True
+            ids += [i for i in album["ids"] if i not in ids]
         try:
             if len(ids) == 1:
                 await self.bot.delete_message(chat_id, ids[0])
@@ -259,11 +339,17 @@ class Guard:
             deleted = False
         self.spawn(self._after(m, actor, v, deleted))
 
-    async def delete_silently(self, m: Message) -> None:
-        """Service messages: delete without alerts or punishment."""
+    async def _report_dry_run(self, m: Message, actor: Actor, v: Verdict) -> None:
+        content = extract(m).text or f"[{_kind(m)}]"
+        self.store.log_violation(actor.user_id, actor.name or "unsigned", v.label("en"), content, "DRY RUN", m.chat.id)
+        await self.alert(v, actor.name or None, actor.user_id, [("act.dry_run", {})], [], content, None, m.chat.id)
+
+    async def delete_silently(self, m: Message, stat: str | None = "service") -> None:
+        """Delete without alerts or punishment (service messages, rest of a bad album)."""
         try:
             await self.bot.delete_message(m.chat.id, m.message_id)
-            self.store.bump("service")
+            if stat:
+                self.store.bump(stat)
         except TelegramAPIError as e:
             log.debug("Service message delete failed: %s", e)
 
@@ -273,7 +359,7 @@ class Guard:
         st.bump("deleted")
         if v.stat != "deleted":
             st.bump(v.stat)
-        content = m.text or m.caption or f"[{_kind(m)}]"
+        content = extract(m).text or f"[{_kind(m)}]"
         acts: list[tuple[str, dict]] = [("act.deleted" if deleted else "act.delete_failed", {})]
         extra: list[str] = []  # raw telegram errors
         headline: tuple[str, dict] | None = None
@@ -291,11 +377,22 @@ class Guard:
                 acts.append(("act.demoted", {}))
                 extra += [] if ok else [resp]
 
-        # 2) Signed post we cannot attribute -> never guess: lock everything down.
+        # 2) Signed post we cannot attribute -> never guess. Policy "emergency":
+        #    lock everything down. Policy "alert": delete and ask to map the
+        #    signature; lock down only on impersonation or a 3rd hit in an hour.
         elif actor.kind == "unknown_signed" and not s["emergency_mode"]:
-            results = await self.set_emergency(True, 0, f"Unidentified signature '{actor.name}' broke: {v.code}")
-            acts.append(("act.em_on", {"n": len(results)}))
-            headline = ("alert.spoof" if actor.spoof else "alert.unknown_sig", {"sig": html.escape(actor.name)})
+            hits = self._unknown_sig_hits[actor.name]
+            now = time.monotonic()
+            hits.append(now)
+            while hits and now - hits[0] > 3600:
+                hits.popleft()
+            lockdown = s["unknown_signature_policy"] == "emergency" or actor.spoof or len(hits) >= 3
+            if lockdown:
+                results = await self.set_emergency(True, 0, f"Unidentified signature '{actor.name}' broke: {v.code}")
+                acts.append(("act.em_on", {"n": len(results)}))
+                headline = ("alert.spoof" if actor.spoof else "alert.unknown_sig", {"sig": html.escape(actor.name)})
+            else:
+                headline = ("alert.unknown_sig_soft", {"sig": html.escape(actor.name), "n": len(hits)})
 
         # 2b) A raid post means a compromised admin account: lock down now.
         if v.critical and not s["emergency_mode"]:
@@ -388,16 +485,50 @@ class Guard:
                 sends.append(self._send(r, chunk))
         await asyncio.gather(*sends)
 
-    async def _send(self, chat_id: int, text: str) -> None:
+    async def _send(self, chat_id: int, text: str, markup=None) -> None:
         try:
-            await self.bot.send_message(chat_id, text[:4096], disable_web_page_preview=True)
+            await self.bot.send_message(chat_id, text[:4096], disable_web_page_preview=True, reply_markup=markup)
         except TelegramAPIError as e:
             log.debug("Alert to %s failed (never started the bot?): %s", chat_id, e)
 
-    async def notify_owners(self, render) -> None:
-        """render: str, or callable(lang) -> str."""
-        await asyncio.gather(*(self._send(o, render(self.lang(o)) if callable(render) else render)
-                               for o in self.owner_ids))
+    async def notify_change(self, actor_id: int, what) -> None:
+        """Tell every OTHER owner that `actor_id` weakened protection. `what`
+        is callable(lang) -> str. A hijacked owner account cannot silently
+        switch the bot off."""
+        name = html.escape(self.store.co_owners.get(actor_id, "") or str(actor_id))
+        self.store.audit(actor_id, "sensitive_change", None, None, what("en"))
+        targets = self.owner_ids - {actor_id}
+        await asyncio.gather(*(self._send(o, f"{ic('owners')} <b>{t(self.lang(o), 'sens.title')}</b>\n" + t(
+            self.lang(o), "sens.body", who=name, id=actor_id, what=what(self.lang(o)))) for o in targets))
+
+    def note_signature(self, m: Message) -> bool:
+        """True when an unsigned post follows signed ones (signatures switched
+        off?). Reported at most once a day per channel."""
+        now = time.time()
+        if m.author_signature:
+            self._last_signed[m.chat.id] = now
+            return False
+        last = self._last_signed.get(m.chat.id)
+        if last is None or now - last > 7 * 86400 or self.store.settings["flags"]["block_channel_posts"]:
+            return False
+        if now - self._unsigned_alerted.get(m.chat.id, 0) < 86400:
+            return False
+        self._unsigned_alerted[m.chat.id] = now
+        return True
+
+    async def notify_owners(self, render, button: tuple[str, str, str] | None = None) -> None:
+        """render: str, or callable(lang) -> str. button: (i18n key, callback, icon)."""
+        from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+        async def one(o: int) -> None:
+            lang = self.lang(o)
+            markup = None
+            if button:
+                b = InlineKeyboardBuilder()
+                b.row(ic.button(t(lang, button[0]), button[1], button[2]))
+                markup = b.as_markup()
+            await self._send(o, render(lang) if callable(render) else render, markup)
+        await asyncio.gather(*(one(o) for o in self.owner_ids))
 
 
 def _format(tpl: str, values: dict) -> str:
@@ -422,6 +553,12 @@ def _chunks(text: str, size: int) -> list[str]:
     if cur:
         out.append(cur)
     return out
+
+
+def _unreachable(msg: str) -> bool:
+    msg = msg.lower()
+    return any(x in msg for x in ("chat not found", "not a member", "bot was kicked", "channel_private",
+                                  "chat_not_found", "have no rights to send", "peer_id_invalid"))
 
 
 def _kind(m: Message) -> str:

@@ -9,12 +9,32 @@ import unicodedata
 from collections import defaultdict, deque
 
 # ---------------------------------------------------------------- normalizing
-_INVISIBLE = dict.fromkeys(
-    map(ord, "​‌‍‎‏⁠⁡⁢⁣⁤﻿­͏᠎؜"),
-    None,
-)
-_ARABIC_DIACRITICS = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭـ]")
+def _build_strip_table() -> dict[int, None]:
+    """Every Unicode "format" character (Cf): zero-width spaces/joiners, bidi
+    overrides and isolates (U+202A–202E, U+2066–2069), word joiners, soft
+    hyphens, Arabic letter mark, tag characters (U+E0000–E007F)… They are
+    invisible and are used to split words and links so filters miss them."""
+    table = {cp: None for cp in range(0x10000) if unicodedata.category(chr(cp)) == "Cf"}
+    table.update({cp: None for cp in range(0xE0000, 0xE0080)})
+    table.update(dict.fromkeys(map(ord, "\u034f\u180e\u115f\u1160\u3164\uffa0"), None))  # fillers
+    return table
+
+
+_INVISIBLE = _build_strip_table()
+# Combining marks (accents, underlines, zalgo, Arabic harakat) stripped for detection.
+_MARKS = re.compile("[" + "".join(
+    re.escape(chr(cp)) for cp in range(0x300, 0x10000) if unicodedata.combining(chr(cp))) + "]")
+# Letters from other scripts that look Latin ("gооgle.cоm" with Cyrillic о).
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "ё": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "к": "k", "і": "i",
+    "ї": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ԛ": "q", "ԝ": "w", "ӏ": "l", "ɑ": "a", "ɡ": "g",
+    "ı": "i", "ȷ": "j", "α": "a", "ο": "o", "ι": "i", "κ": "k", "ν": "v", "ρ": "p", "υ": "u", "χ": "x",
+    "ϲ": "c", "ϳ": "j", "օ": "o", "ս": "u", "ⅼ": "l", "ᴄ": "c", "ᴋ": "k", "ᴏ": "o", "ꮪ": "s",
+})
+_ARABIC_DIACRITICS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
 _ARABIC_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+
+
 # Letter classes for the kasra detector. Every Arabic/Latin spelling of the
 # same sound maps to one class letter, then the word's class skeleton must
 # match a known spelling *exactly* (no fuzzy matching: that flagged "شكرا").
@@ -35,12 +55,23 @@ _KASRA_WORD = re.compile(
 )
 _HAS_K = re.compile("[كkcq]")
 _LETTERS_ONLY = re.compile(r"[^\w]|[\d_]")
+# Digits and symbols used as letters ("k4sr4", "ka$ra").
+_ARABIC_LETTER = re.compile(r"[\u0621-\u064a]")
+_KASRA_DIGITS = str.maketrans({"4": "a", "@": "a", "3": "e", "1": "i", "0": "o", "5": "s", "$": "s", "7": "t"})
 
 
 def normalize(text: str) -> str:
-    """NFKC (turns ｆｕｌｌｗｉｄｔｈ / 𝐛𝐨𝐥𝐝 letters into plain ones), strips
-    invisible characters and lowercases."""
-    return unicodedata.normalize("NFKC", text).translate(_INVISIBLE).casefold()
+    """Detection form of a text: NFKC (ｆｕｌｌｗｉｄｔｈ / 𝐛𝐨𝐥𝐝 → plain), invisible
+    format characters removed, combining marks removed, lowercased, and
+    Latin look-alikes from other scripts mapped to Latin."""
+    t = unicodedata.normalize("NFKC", text).translate(_INVISIBLE)
+    t = _MARKS.sub("", t)
+    return t.casefold().translate(_CONFUSABLES)
+
+
+def fold_arabic(normalized: str) -> str:
+    """normalize_words() for text that already went through normalize()."""
+    return _ARABIC_DIACRITICS.sub("", normalized).translate(_ARABIC_MAP)
 
 
 def normalize_words(text: str) -> str:
@@ -57,14 +88,19 @@ def _kasra_skeleton(letters: str) -> str:
 
 
 def contains_kasra(text: str) -> bool:
+    return kasra_in(normalize_words(text))
+
+
+def kasra_in(norm: str) -> bool:
     """Whole-word match of "كسرة" and its disguises: separators inside the
     word (ك.س.ر.ة, كسـ،ـرة, k-s-r-a), spaced or line-split letters (ك س ر ة),
     repeated letters, mixed scripts, Arabic prefixes (الكسرة, والكسرات).
     Ordinary words that merely contain similar letters are never matched."""
-    norm = normalize_words(text)
     if not _HAS_K.search(norm):
         return False
-    words = [_LETTERS_ONLY.sub("", w) for w in norm.split()]
+    # Digits are letters in Latin words ("k4sr4") but separators in Arabic ones ("ك5س5ر5ة").
+    words = [_LETTERS_ONLY.sub("", w if _ARABIC_LETTER.search(w) else w.translate(_KASRA_DIGITS))
+             for w in norm.split()]
     words = [w for w in words if w]
     for i, w in enumerate(words):
         if len(w) > 3:
@@ -114,13 +150,24 @@ def contains_profanity(text: str) -> bool:
     return bool(_PROFANITY.search(normalize_words(text)))
 
 
+def profanity_in(norm: str) -> bool:
+    return bool(_PROFANITY.search(norm))
+
+
 def raid_score(text: str) -> int:
+    return raid_score_in(normalize_words(text))
+
+
+def raid_score_in(n: str) -> int:
     """Signs of a raid ("كسرة") post: insults, a team name, hacking words,
-    a Telegram handle/link, typical taunts. 3+ is treated as a raid."""
-    n = normalize_words(text)
-    score = 2 if _PROFANITY.search(n) else 0
-    score += sum(1 for r in _RAID_MARKERS if r.search(n))
-    return score
+    a Telegram handle/link, typical taunts. 3+ is treated as a raid — but
+    only with a strong signal (insults or hacking words): "Join our team at
+    t.me/x by @admin" is an ordinary post, not a raid."""
+    profane = bool(_PROFANITY.search(n))
+    markers = [bool(r.search(n)) for r in _RAID_MARKERS]
+    if not (profane or markers[1]):  # markers[1] = hacking words
+        return min(2, sum(markers))
+    return (2 if profane else 0) + sum(markers)
 
 
 # ---------------------------------------------------------------------- links
@@ -134,11 +181,13 @@ _OBFUSCATED_DOT = re.compile(
     r"|[。．｡․۔·•∙]"
 )
 _COMMA_DOT = re.compile(r"(?<=\w)\s*[,،]\s*(?=(?:" + _COMMON_TLDS + r")\b)")
-_SPACED_DOT = re.compile(r"[\w-]+(?:\s+\.\s*|\s*\.\s+)(?:" + _COMMON_TLDS + r")\b")
+_SPACED_DOT = re.compile(r"[\w-](?:\s+\.\s*|\s*\.\s+)(?:" + _COMMON_TLDS + r")\b")
 
 # The strict rule requested: ANY "<something>.<2+ latin letters>" is a link
 # (k.com, k.xx, abc.qwe, موقع.com, file.txt). Digits-only endings (3.14) are not.
-_ANY_DOMAIN = re.compile(r"(?<![\w-])[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}")
+# Equivalent to "label(.label)*.tld" but linear-time: one label character
+# right before a dot followed by 2+ Latin letters is enough to call it a link.
+_ANY_DOMAIN = re.compile(r"[\w-]\.[a-z]{2,}")
 _SCHEME = re.compile(r"\b[a-z][a-z0-9+.-]{1,15}://|\btg:|\bwww\d?\.")
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _MARKUP_LINK = re.compile(r"\[[^\]]+\]\([^)]+\)|<a\s[^>]*href", re.I)
@@ -155,13 +204,23 @@ def contains_link(text: str) -> bool:
 
 
 # --------------------------------------------------------------------- phones
-_PHONE = re.compile(r"(?<!\w)(?:\+|00)?\(?\d[\d\s\-()]{5,}\d(?!\w)")
+_PHONE = re.compile(r"(?<!\w)(?:\+|00)?\(?\d[\d\s\-()]{5,24}\d(?!\w)")
+
+
+_NUMERIC_RANGE = re.compile(r"\d{2,}\s*-\s*\d{2,}")
 
 
 def contains_phone(text: str) -> bool:
+    """A phone number starts with +, 00 or 0, or is a long digit run.
+    Dates (2026-12-15) and ranges (25000-30000) are not phone numbers."""
     for m in _PHONE.finditer(text):
-        n = sum(c.isdigit() for c in m.group())
-        if 7 <= n <= 15:
+        cand = m.group().strip()
+        n = sum(c.isdigit() for c in cand)
+        if not 7 <= n <= 15:
+            continue
+        if cand[0] in "+0(" or unicodedata.digit(cand[0], -1) == 0:
+            return True
+        if n >= 10 and not _NUMERIC_RANGE.fullmatch(cand):
             return True
     return False
 
@@ -175,8 +234,39 @@ def contains_english(text: str) -> bool:
     return bool(_LATIN.search(text))
 
 
+# ----------------------------------------------------------------- scripts
+SCRIPTS = {
+    "block_cyrillic": re.compile(r"[\u0400-\u04ff\u0500-\u052f]"),
+    "block_cjk": re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]"),
+    "block_hebrew": re.compile(r"[\u0590-\u05ff]"),
+    "block_indic": re.compile(r"[\u0900-\u0dff]"),
+}
+# "Zalgo" text: stacks of combining marks used to break filters and layouts.
+# Arabic diacritics (U+064B–U+0652) are deliberately not in this range.
+_ZALGO = re.compile(r"[\u0300-\u036f\u0483-\u0489\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]{3,}")
+
+
+def contains_zalgo(raw: str) -> bool:
+    return bool(_ZALGO.search(raw))
+
+
+_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u3030\u303D\u3297\u3299\U0001F1E6-\U0001F1FF]"
+)
+
+
+def count_emoji(raw: str) -> int:
+    return len(_EMOJI.findall(raw))
+
+
 # ----------------------------------------------------------- mentions/hashtags
 _MENTION = re.compile(r"@\w{4,32}")
+_USERNAME = re.compile(r"(?<![\w@])@[a-z][a-z0-9_]{3,31}")
+
+
+def contains_username(text: str) -> bool:
+    """`text` must be normalize()d. A public @username (channel/bot/user promotion)."""
+    return bool(_USERNAME.search(text))
 _HASHTAG = re.compile(r"#\w+")
 
 
@@ -189,42 +279,99 @@ def count_hashtags(text: str) -> int:
 
 
 # ------------------------------------------------------------ forbidden words
-class WordMatcher:
-    """All forbidden words compiled into ONE regex (whole-word, case and
-    diacritic insensitive). Rebuilt only when the list changes, so a check is
-    a single regex scan no matter how many words there are."""
+_WORD = re.compile(r"\w+")
 
-    __slots__ = ("_regex", "_substr", "_original")
+
+class WordMatcher:
+    """Forbidden words as hash sets: the text is split into words once and
+    every word / word-pair / … is a set lookup, so the cost depends on the
+    post's length, not on how many words are banned (thousands are fine).
+    Whole-word, case and diacritic insensitive; entries containing symbols
+    ("+18", "don't …") fall back to a plain substring check."""
+
+    __slots__ = ("_phrases", "_max_n", "_substr", "_original")
 
     def __init__(self, words: list[str]):
         self._original: dict[str, str] = {}
-        whole: list[str] = []
+        self._phrases: set[str] = set()
         self._substr: list[str] = []
+        self._max_n = 1
         for w in words:
-            n = normalize_words(w).strip()
+            n = " ".join(normalize_words(w).split())
             if not n:
                 continue
             self._original.setdefault(n, w)
             if any(not (c.isalnum() or c.isspace()) for c in n):
-                self._substr.append(n)  # words with symbols: plain substring
+                self._substr.append(n)
             else:
-                whole.append(r"\s+".join(map(re.escape, n.split())))
-        whole.sort(key=len, reverse=True)
-        self._regex = re.compile(r"(?<!\w)(?:" + "|".join(whole) + r")(?!\w)") if whole else None
+                self._phrases.add(n)
+                self._max_n = max(self._max_n, n.count(" ") + 1)
 
     def find(self, normalized_words_text: str) -> str | None:
-        if self._regex is not None:
-            m = self._regex.search(normalized_words_text)
-            if m:
-                key = " ".join(m.group().split())
-                return self._original.get(key, m.group())
-        for s in self._substr:
-            if s in normalized_words_text:
-                return self._original[s]
+        tokens = _WORD.findall(normalized_words_text)
+        phrases, max_n = self._phrases, self._max_n
+        for i, tok in enumerate(tokens):
+            if tok in phrases:
+                return self._original[tok]
+            joined = tok
+            for j in range(i + 1, min(i + max_n, len(tokens))):
+                joined += " " + tokens[j]
+                if joined in phrases:
+                    return self._original[joined]
+        for sub in self._substr:
+            if sub in normalized_words_text:
+                return self._original[sub]
         return None
 
     def __len__(self) -> int:
         return len(self._original)
+
+
+# --------------------------------------------------------- raid samples
+_STOP = frozenset("""
+في من على الى إلى عن مع هذا هذه ذلك تلك هو هي هم انت انا نحن كان كانت يكون لا ما لم لن قد كل او أو ثم بعد قبل
+عند حتى اذا إذا الذي التي الذين هناك هنا ايضا أيضا جدا شي شيء يا و ف ب ل ك ال اللي هاي هذي شنو ليش وين
+the a an and or of to in on at for with is are was were be this that it you we they i he she by from as not
+""".split())
+
+
+def _tokens(folded: str) -> frozenset[str]:
+    return frozenset(w for w in _WORD.findall(folded) if len(w) > 1 and w not in _STOP and not w.isdigit())
+
+
+class SampleMatcher:
+    """Learned raid posts. A new post is "similar" when it shares at least 5
+    distinctive words with a sample and those cover >= threshold of the
+    smaller of the two (overlap coefficient). Rewording a few words, adding
+    text around it, or reordering lines does not escape it."""
+
+    __slots__ = ("_samples",)
+
+    def __init__(self, samples: list[str]):
+        self._samples: list[tuple[frozenset[str], str]] = []
+        for text in samples:
+            toks = _tokens(normalize_words(text))
+            if len(toks) >= 5:
+                self._samples.append((toks, text[:80]))
+
+    def find(self, folded: str, threshold: float) -> tuple[float, str] | None:
+        if not self._samples:
+            return None
+        toks = _tokens(folded)
+        if len(toks) < 5:
+            return None
+        best: tuple[float, str] | None = None
+        for sample, label in self._samples:
+            shared = len(toks & sample)
+            if shared < 5:
+                continue
+            score = shared / min(len(toks), len(sample))
+            if score >= threshold and (best is None or score > best[0]):
+                best = (score, label)
+        return best
+
+    def __len__(self) -> int:
+        return len(self._samples)
 
 
 # ------------------------------------------------------ flood and duplicates
@@ -235,6 +382,16 @@ class RateTracker:
     def __init__(self) -> None:
         self._posts: dict[object, deque] = defaultdict(deque)  # (ts, message_id)
         self._content: dict[object, deque] = defaultdict(deque)  # (ts, signature)
+        self._albums: dict[object, float] = {}  # album key -> first seen
+
+    def album_seen(self, key: object) -> bool:
+        """True for the 2nd..Nth item of an album: an album counts as ONE
+        post for flood and duplicate detection."""
+        now = time.monotonic()
+        if key in self._albums and now - self._albums[key] < 120:
+            return True
+        self._albums[key] = now
+        return False
 
     def flood(self, author: object, message_id: int, thresholds: list) -> list[int] | None:
         now = time.monotonic()
@@ -267,6 +424,7 @@ class RateTracker:
     def gc(self) -> None:
         """Drop empty/stale keys (called periodically)."""
         now = time.monotonic()
+        self._albums = {k: v for k, v in self._albums.items() if now - v < 120}
         for store in (self._posts, self._content):
             for key in [k for k, dq in store.items() if not dq or now - dq[-1][0] > 3600]:
                 del store[key]

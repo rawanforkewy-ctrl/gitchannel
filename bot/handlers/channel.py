@@ -8,6 +8,9 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatMemberUpdated, Message
 
+from .. import sentinel
+from ..content import text_fingerprint
+from ..constants import REQUIRED_BOT_RIGHTS
 from ..engine import evaluate, evaluate_edit, is_service, media_signature
 from ..guard import Guard
 from ..i18n import t
@@ -22,15 +25,28 @@ async def on_post(m: Message, guard: Guard) -> None:
     if not guard.is_protected_channel(m.chat.id):
         return
     if is_service(m):
+        await sentinel.on_service(guard, m)
         if guard.store.settings["flags"]["delete_service"]:
             await guard.delete_silently(m)
         return
+    if guard.album_condemned(m):  # the rest of an album whose other item broke a rule
+        await guard.delete_silently(m, stat=None)
+        return
+    if guard.note_signature(m):
+        title = html.escape(await guard.title(m.chat.id))
+        guard.spawn(guard.notify_owners(lambda lg: f"{ic('warn')} " + t(lg, "watch.unsigned", c=title)))
     actor = await guard.resolve(m)
     verdict = evaluate(m, actor, guard.store, guard.rates)
     if verdict:
         await guard.enforce(m, actor, verdict)
         return
-    guard.store.remember_post(m.chat.id, m.message_id, m.text or m.caption or "", media_signature(m))
+    guard.track_album(m)
+    guard.store.remember_post(m.chat.id, m.message_id, text_fingerprint(m), media_signature(m))
+    flags = guard.store.settings["flags"]
+    if flags["archive_posts"]:
+        guard.spawn(sentinel.archive_post(guard, m))
+    if flags["ocr_images"] and m.photo:
+        guard.spawn(sentinel.ocr_check(guard, m, actor))
 
 
 @router.edited_channel_post()
@@ -38,12 +54,25 @@ async def on_edit(m: Message, guard: Guard) -> None:
     if not guard.is_protected_channel(m.chat.id):
         return
     actor = await guard.resolve(m)
-    verdict = evaluate_edit(m, actor, guard.store) or evaluate(m, actor, guard.store, None)
+    verdict = evaluate_edit(m, actor, guard.store)
+    if verdict is None:
+        probe = m
+        old = guard.store.post_record(m.chat.id, m.message_id)
+        if old is not None and old == (text_fingerprint(m), media_signature(m)):
+            # Only the buttons changed. People cannot add inline buttons from
+            # Telegram, only bots can (comments/reactions bots), so ignore them.
+            probe = m.model_copy(update={"reply_markup": None})
+        verdict = evaluate(probe, actor, guard.store, None)
     if verdict:
-        guard.store.recent_posts.pop((m.chat.id, m.message_id), None)
+        guard.store.forget_post(m.chat.id, m.message_id)
         await guard.enforce(m, actor, verdict)
         return
-    guard.store.remember_post(m.chat.id, m.message_id, m.text or m.caption or "", media_signature(m))
+    guard.store.remember_post(m.chat.id, m.message_id, text_fingerprint(m), media_signature(m))
+
+
+@router.chat_member(F.chat.type == "channel")
+async def on_member(ev: ChatMemberUpdated, guard: Guard) -> None:
+    await sentinel.on_member_update(guard, ev)
 
 
 async def _leave(bot: Bot, chat_id: int) -> None:
@@ -66,16 +95,28 @@ async def on_membership(ev: ChatMemberUpdated, guard: Guard, bot: Bot) -> None:
             await _leave(bot, ev.chat.id)
         return
 
+    adder = ev.from_user.id if ev.from_user else None
+    me = await sentinel.bot_id(guard)
+    tampered = guard.is_protected_channel(ev.chat.id) and adder not in (None, me) and not guard.is_owner(adder)
+
     if status in ("left", "kicked"):
         if guard.is_protected_channel(ev.chat.id):
             guard.store.remove_channel(ev.chat.id)
-            await guard.notify_owners(lambda lg: ic("warn") + " " + t(lg, "channel.removed", t=title))
+            if tampered:
+                await _tampered(guard, ev, "act.bot_removed")
+            else:
+                await guard.notify_owners(lambda lg: ic("warn") + " " + t(lg, "channel.removed", t=title))
         return
 
-    adder = ev.from_user.id if ev.from_user else None
     if status == "administrator":
         if guard.is_protected_channel(ev.chat.id):
             guard.store.audit(adder or 0, "bot_rights_changed", ev.chat.id)
+            lost = [r for r in REQUIRED_BOT_RIGHTS if not getattr(ev.new_chat_member, r, True)]
+            if tampered and lost:
+                await _tampered(guard, ev, "act.bot_limited")
+            elif lost:
+                await guard.notify_owners(lambda lg: ic("warn") + " " + t(
+                    lg, "channel.lost", t=title, r=", ".join(lost)))
             return
         if not guard.is_owner(adder):
             guard.store.audit(adder or 0, "rejected_channel", ev.chat.id, False, ev.chat.title or "")
@@ -89,5 +130,20 @@ async def on_membership(ev: ChatMemberUpdated, guard: Guard, bot: Bot) -> None:
 
     # Demoted to a plain member: still listed, but it can no longer enforce.
     if guard.is_protected_channel(ev.chat.id):
-        await guard.notify_owners(lambda lg: ic("warn") + " " + t(
-            lg, "channel.lost", t=title, r="administrator"))
+        if tampered:
+            await _tampered(guard, ev, "act.bot_limited")
+        else:
+            await guard.notify_owners(lambda lg: ic("warn") + " " + t(lg, "channel.lost", t=title, r="administrator"))
+
+
+async def _tampered(guard: Guard, ev: ChatMemberUpdated, act_key: str) -> None:
+    """A non-owner removed or weakened the bot: a takeover in progress."""
+    actor = ev.from_user
+    res = await sentinel._freeze_actor(guard, ev.chat.id, actor.id, "Tampered with the bot")
+    guard.store.bump("admin_alerts")
+    if not guard.store.settings["emergency_mode"]:
+        await guard.set_emergency(True, 0, f"Bot tampered by {actor.id}")
+    title = html.escape(ev.chat.title or str(ev.chat.id))
+    await guard.notify_owners(lambda lg: f"{ic('emergency')} <b>{t(lg, 'alert.high')}</b>\n" + t(
+        lg, "watch.bot_tampered", c=title, who=html.escape(actor.full_name or str(actor.id)), id=actor.id,
+        act=t(lg, act_key), r=html.escape(res)))
